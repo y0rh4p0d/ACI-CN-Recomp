@@ -10,9 +10,11 @@ static uint16_t be16(const uint8_t* p){ return (uint16_t)(p[0]<<8|p[1]); }
 int main(int argc, char** argv){
     if(argc<3){ fprintf(stderr,"usage: %s <image.elf> <out.c> [funcname] [--raw 0xBASE 0xENTRY]\n"
                        "  --raw: input is a headerless LS blob loaded at BASE (e.g. a SPURS\n"
-                       "         policy module DMA'd to 0xa00), not an SPU ELF.\n",argv[0]); return 2; }
+                       "         policy module DMA'd to 0xa00), not an SPU ELF.\n"
+                       "  --reloc: the code runs at any LS address (SPUContext.pc_bias is added to BASE).\n",argv[0]); return 2; }
     const char* fname = (argc>3 && argv[3][0]!='-') ? argv[3] : "spu_run";
-    uint32_t raw_base=0, raw_entry=0; bool raw=false;
+    uint32_t raw_base=0, raw_entry=0; bool raw=false, reloc=false;
+    for(int i=3;i<argc;i++) if(!strcmp(argv[i],"--reloc")) reloc=true;
     for(int i=3;i<argc;i++)
         if(!strcmp(argv[i],"--raw") && i+2<argc){ raw=true;
             raw_base=(uint32_t)strtoul(argv[i+1],0,0); raw_entry=(uint32_t)strtoul(argv[i+2],0,0); }
@@ -21,7 +23,7 @@ int main(int argc, char** argv){
     std::vector<uint8_t> buf(n); if(fread(buf.data(),1,n,f)!=(size_t)n){return 1;} fclose(f);
     const uint8_t* b=buf.data();
     if(raw){
-        std::string c=spu_lift_image(b, raw_base, (uint32_t)n, raw_entry, fname);
+        std::string c=spu_lift_image(b, raw_base, (uint32_t)n, raw_entry, fname, reloc);
         FILE* o=fopen(argv[2],"wb"); if(!o){ perror("out"); return 1; }
         fwrite(c.data(),1,c.size(),o); fclose(o);
         fprintf(stderr,"lifted raw %ld bytes @0x%x (entry 0x%x) -> %s\n",n,raw_base,raw_entry,argv[2]);

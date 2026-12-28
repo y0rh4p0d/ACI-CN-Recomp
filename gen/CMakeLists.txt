@@ -13,75 +13,63 @@ set_source_files_properties(
   ../rsx/spv.c
   ../rsx/vr.c
   PROPERTIES COMPILE_OPTIONS "-O2")
-set_source_files_properties(
-  spu_body_spu_auto_d3a180.c
-  PROPERTIES COMPILE_OPTIONS "-O0")
-set_source_files_properties(
-  spu_body_spu_auto_d42600.c
-  PROPERTIES COMPILE_OPTIONS "-O2")
-set_source_files_properties(
-  spu_rt.c
-  spu_interp.c
-  spu_body_spu_run_ss.c
+set(SHADER_SOURCES ../rsx/fp_decode.c ../rsx/fp_spirv.c ../rsx/spv.c ../rsx/spv.h ../rsx/vp_decode.c ../rsx/vp_spirv.c
+  ../rsx/vk_draw.c ../rsx/vk_ahead.inc ../rsx/vk_vr.inc)
+set(SHADER_STAMP "")
+foreach(file ${SHADER_SOURCES})
+  file(SHA1 "${CMAKE_CURRENT_SOURCE_DIR}/${file}" hash)
+  string(APPEND SHADER_STAMP ${hash})
+endforeach()
+string(SHA1 SHADER_STAMP "${SHADER_STAMP}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SHADER_SOURCES})
+set_property(SOURCE ../rsx/vk_draw.c APPEND PROPERTY COMPILE_DEFINITIONS "SHADER_STAMP=\"${SHADER_STAMP}\"")
+file(GLOB PPU_CODE RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS ppc_func_*.c)
+set_source_files_properties(${PPU_CODE}
+  PROPERTIES COMPILE_OPTIONS "-O2;-fwrapv;-fno-inline-functions")
+set(SPU_CODE
+  spu_body_spu_job_beff00.c
+  spu_body_spu_job_bfa000.c
+  spu_body_spu_job_c05d00.c
+  spu_body_spu_job_c06a80.c
+  spu_body_spu_job_c14a80.c
+  spu_body_spu_job_c17780.c
+  spu_body_spu_job_c1b200.c
+  spu_body_spu_job_c1eb80.c
+  spu_body_spu_job_c27800.c
+  spu_body_spu_job_c2aa00.c
+  spu_body_spu_job_c2cf80.c
+  spu_body_spu_job_c3f400.c
+  spu_body_spu_job_c41a00.c
+  spu_body_spu_job_c43c00.c
+  spu_body_spu_job_c46680.c
+  spu_body_spu_job_c47380.c
+  spu_body_spu_job_c61380.c
+  spu_body_spu_job_c62580.c
+  spu_body_spu_job_c8cb80.c
+  spu_body_spu_job_c91780.c
+  spu_body_spu_job_ca3480.c
+  spu_body_spu_job_cb0f00.c
+  spu_body_spu_job_cfcf80.c
+  spu_body_spu_job_d08180.c
+  spu_body_spu_job_d0da00.c
+  spu_body_spu_job_d1cd00.c
+  spu_body_spu_job_pac1.c
   spu_body_spu_run_jc.c
+  spu_body_spu_run_jq.c
+  spu_body_spu_run_jq_8000.c
   spu_body_spu_run_p3.c
   spu_body_spu_run_sre_a.c
   spu_body_spu_run_sre_b.c
+  spu_body_spu_run_ss.c
   spu_body_spu_task_a.c
-  spu_body_spu_job_c06a80.c
-  spu_body_spu_job_d08180.c
-  spu_body_spu_job_c46680.c
-  spu_body_spu_job_cfcf80.c
-  spu_body_spu_job_d08180_b.c
-  spu_body_spu_run_jq.c
-  spu_body_spu_job_c2aa00.c
-  spu_body_spu_job_c05d00.c
-  spu_body_spu_job_pac1.c
-  spu_body_spu_job_c17780.c
-  spu_body_spu_job_c2cf80.c
-  spu_body_spu_job_c3f400.c
-  spu_body_spu_job_c43c00.c
-  spu_body_spu_job_cfcf80_b.c
-  spu_body_spu_job_c14a80.c
-  spu_body_spu_job_beff00.c
-  spu_body_spu_job_c1eb80.c
-  spu_body_spu_job_ca3480.c
-  spu_body_spu_job_cfcf80_c.c
-  spu_body_spu_job_c8cb80.c
-  spu_body_spu_job_c1b200.c
-  spu_body_spu_job_c61380.c
-  spu_body_spu_job_c41a00.c
-  spu_body_spu_job_c27800.c
-  spu_body_spu_job_c47380.c
-  spu_body_spu_job_bfa000.c
-  spu_body_spu_job_c62580.c
-  spu_body_spu_job_c91780.c
-  spu_body_spu_job_cb0f00.c
-  spu_body_spu_job_cb0f00_s1b400.c
-  spu_body_spu_job_cb0f00_s1d000.c
-  spu_body_spu_job_ca3480_b.c
-  spu_body_spu_job_4291da02_full.c
-  spu_body_spu_job_42a86002_full.c
-  spu_body_spu_job_42990002_full.c
-  spu_body_spu_job_429d1e02_full.c
-  spu_body_spu_run_jq_8000.c
-  spu_body_spu_job_c8cb80_s5c00.c
-  spu_body_spu_job_c91780_s14000.c
-  spu_body_spu_job_d1cd00_s37600.c
-  spu_body_spu_job_ca3480_s1e800.c
-  spu_body_spu_job_c91780_s15400.c
-  spu_body_spu_job_ca3480_s24c00.c
-  spu_body_spu_job_ca3480_s25000.c
-  spu_body_spu_job_cb0f00_s5c00.c
-  spu_body_spu_job_cb0f00_s17000.c
-  spu_body_spu_job_ca3480_s16c00.c
-  spu_body_spu_job_ca3480_s1ec00.c
-  spu_body_spu_job_ca3480_s1f000.c
-  spu_body_spu_job_cb0f00_s1a800.c
-  spu_body_spu_job_cb0f00_s1cc00.c
-  spu_body_spu_job_c91780_s2c800.c
-  spu_body_spu_job_c91780_s2cc00.c
-  PROPERTIES COMPILE_OPTIONS "-O2")
+  spu_body_spu_auto_d3a180.c
+  spu_body_spu_auto_d42600.c
+  spu_body_spu_auto_1e020380.c
+  spu_body_spu_auto_1e020c00.c
+)
+set_source_files_properties(${SPU_CODE} spu_interp.c
+  PROPERTIES COMPILE_OPTIONS "-O2;-fwrapv;-frounding-math")
+set_source_files_properties(spu_rt.c PROPERTIES COMPILE_OPTIONS "-O2")
 add_executable(game
   ppc_main.c
   ppc_hle.c
@@ -119,84 +107,7 @@ add_executable(game
   ../rsx/tex_decode.c
   ../rsx/dbg_shaders.c
   ../rsx/dres.c
-  spu_body_spu_run_sre_a.c
-  spu_body_spu_run_sre_b.c
-  spu_body_spu_run_ss.c
-  spu_body_spu_run_jc.c
-  spu_body_spu_run_p3.c
-  spu_body_spu_job_c06a80.c
-  spu_body_spu_job_d08180.c
-  spu_body_spu_task_a.c
-  spu_body_spu_auto_d3a180.c
-  spu_body_spu_auto_d42600.c
-  spu_body_spu_auto_1e020380.c
-  spu_body_spu_auto_1e020c00.c
-  spu_body_spu_job_c46680.c
-  spu_body_spu_job_cfcf80.c
-  spu_body_spu_job_d08180_b.c
-  spu_body_spu_run_jq.c
-  spu_body_spu_job_c2aa00.c
-  spu_body_spu_job_c05d00.c
-  spu_body_spu_job_pac1.c
-  spu_body_spu_job_c17780.c
-  spu_body_spu_job_c2cf80.c
-  spu_body_spu_job_c3f400.c
-  spu_body_spu_job_c43c00.c
-  spu_body_spu_job_cfcf80_b.c
-  spu_body_spu_job_c14a80.c
-  spu_body_spu_job_beff00.c
-  spu_body_spu_job_c1eb80.c
-  spu_body_spu_job_ca3480.c
-  spu_body_spu_job_cfcf80_c.c
-  spu_body_spu_job_c8cb80.c
-  spu_body_spu_job_c1b200.c
-  spu_body_spu_job_c61380.c
-  spu_body_spu_job_c41a00.c
-  spu_body_spu_job_c27800.c
-  spu_body_spu_job_c47380.c
-  spu_body_spu_job_bfa000.c
-  spu_body_spu_job_c62580.c
-  spu_body_spu_job_c91780.c
-  spu_body_spu_job_cb0f00.c
-  spu_body_spu_job_cb0f00_s1b400.c
-  spu_body_spu_job_cb0f00_s1d000.c
-  spu_body_spu_job_ca3480_b.c
-  spu_body_spu_job_4291da02_full.c
-  spu_body_spu_job_42a86002_full.c
-  spu_body_spu_job_42990002_full.c
-  spu_body_spu_job_429d1e02_full.c
-  spu_body_spu_job_ca3480_s22400.c
-  spu_body_spu_job_d1cd00_s7c00.c
-  spu_body_spu_job_d0da00_s7c00.c
-  spu_body_spu_job_ca3480_s1e400.c
-  spu_body_spu_job_ca3480_s21800.c
-  spu_body_spu_job_ca3480_s21c00.c
-  spu_body_spu_job_ca3480_s22000.c
-  spu_body_spu_job_ca3480_s24800.c
-  spu_body_spu_job_c91780_s16800.c
-  spu_body_spu_job_c91780_s16c00.c
-  spu_body_spu_job_c91780_s17000.c
-  spu_body_spu_job_c91780_s17400.c
-  spu_body_spu_job_c91780_s5c00.c
-  spu_body_spu_job_c91780_s16400.c
-  spu_body_spu_run_jq_8000.c
-  spu_body_spu_job_c8cb80_s5c00.c
-  spu_body_spu_job_c91780_s14000.c
-  spu_body_spu_job_d1cd00_s37600.c
-  spu_body_spu_job_ca3480_s1e800.c
-  spu_body_spu_job_c91780_s15400.c
-  spu_body_spu_job_ca3480_s24c00.c
-  spu_body_spu_job_ca3480_s25000.c
-  spu_body_spu_job_cb0f00_s5c00.c
-  spu_body_spu_job_cb0f00_s17000.c
-  spu_body_spu_job_ca3480_s16c00.c
-  spu_body_spu_job_ca3480_s1ec00.c
-  spu_body_spu_job_ca3480_s1f000.c
-  spu_body_spu_job_cb0f00_s1a800.c
-  spu_body_spu_job_cb0f00_s1cc00.c
-  spu_body_spu_job_c91780_s2c800.c
-  spu_body_spu_job_c91780_s2cc00.c
-  spu_reloc_imgs.c
+  ${SPU_CODE}
   prx_segs.c
   spu_bodies.c
   ppc_func_000.c

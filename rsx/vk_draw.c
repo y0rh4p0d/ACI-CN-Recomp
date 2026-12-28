@@ -189,7 +189,7 @@ static void surf_link(Surf* s){
 }
 
 typedef struct { uint64_t key, same, last_use; VkPipeline pipe;
-                 uint32_t used_attrs, tex_used, vtex_used, nconst; int next; } Pipe;
+                 uint32_t used_attrs, tex_used, vtex_used, nconst; int next, kept; } Pipe;
 #define NPIPE     8192
 #define NPIPEBUCK 16384
 static Pipe g_pipe[NPIPE]; static int g_npipe;
@@ -429,6 +429,7 @@ static VkImageViewType flat_view_type(void){
     return g_vr?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D;
 }
 
+static void ahead_start(void);
 static int draw_up(void){
     if(g_up) return g_up>0;
     if(!rsxvk_init()){ g_up=-1; return 0; }
@@ -654,6 +655,7 @@ static int draw_up(void){
       } }
 
     g_up=1;
+    ahead_start();
     fprintf(stderr,"[RSXD] draw path up\n");
     return 1;
 }
@@ -1281,6 +1283,9 @@ static uint32_t vtex_half_texel_mask(void){
     return mask;
 }
 
+static VkPipelineCache pipe_cache(void);
+#include "vk_ahead.inc"
+
 static VkPipelineCache g_pcache;
 static volatile LONG g_pcache_new;
 static const char* const g_pcache_path="cache/pipelines.bin";
@@ -1291,6 +1296,7 @@ static DWORD WINAPI pipe_cache_saver(LPVOID arg){
     LONG saved=0;
     for(;;){
         Sleep(10000);
+        ahead_flush();
         LONG now=g_pcache_new;
         if(now==saved) continue;
         size_t n=0;
@@ -1375,6 +1381,31 @@ static uint64_t vp_program_hash(uint32_t* count){
     return hash;
 }
 
+static int pipe_slot(void){
+    int slot;
+    if(g_npipe<NPIPE) slot=g_npipe++;
+    else {
+        slot=0;
+        for(int i=1;i<NPIPE;i++)
+            if(g_pipe[i].last_use<g_pipe[slot].last_use) slot=i;
+        uint32_t ob=(uint32_t)g_pipe[slot].key&(NPIPEBUCK-1);
+        for(int* pp=&g_pipe_head[ob]; *pp; pp=&g_pipe[*pp-1].next)
+            if(*pp-1==slot){ *pp=g_pipe[slot].next; break; }
+        int shared=0;
+        for(int i=0;i<NPIPE;i++) if(i!=slot&&g_pipe[i].pipe==g_pipe[slot].pipe){ shared=1; break; }
+        if(shared||g_pipe[slot].kept) ;
+        else if(g_nretired<(int)(sizeof g_pipe_retired/sizeof g_pipe_retired[0]))
+            g_pipe_retired[g_nretired++]=g_pipe[slot].pipe;
+        else { cmd_submit();
+               vkDestroyPipeline(g_dev,g_pipe[slot].pipe,NULL); }
+        g_dppipeevict++;
+        { static int wn; if(wn++<8) fprintf(stderr,
+            "[RSXD] pipeline cache full (%d entries) - evicting LRU. If this "
+            "repeats, the working set exceeds NPIPE; raise it.\n",NPIPE); }
+    }
+    return slot;
+}
+
 static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf* rt, const VrPlan* plan,
                            uint32_t* out_used_attrs, uint32_t* out_tex_used,
                            uint32_t* out_vtex_used, uint32_t* out_nconst){
@@ -1439,6 +1470,15 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf
         DP_T1(DP_KEY,t_key2);
         return p->pipe; }
     DP_T1(DP_KEY,t_key2);
+    { const AheadPipe* p=ahead_find(h);
+      VkPipeline ready=p?ahead_same(p->same):VK_NULL_HANDLE;
+      if(ready){
+          int slot=pipe_slot();
+          g_pipe[slot]=(Pipe){.key=h,.same=p->same,.last_use=++g_pipe_clock,.pipe=ready,.used_attrs=p->used,
+              .tex_used=p->tex_used,.vtex_used=p->vtex_used,.nconst=p->nconst,.next=g_pipe_head[buck],.kept=1};
+          g_pipe_head[buck]=slot+1;
+          *out_used_attrs=p->used; *out_tex_used=p->tex_used; *out_vtex_used=p->vtex_used; *out_nconst=p->nconst;
+          return ready; } }
     DP_T0(t_build);
     if(dprof_on()){
         static uint64_t kseen[4096]; static int nk;
@@ -1498,12 +1538,8 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf
       if(fsfile){ FILE* ff=fopen(fsfile,"rb");
           if(ff){ size_t n3=fread(fs_spv,4,262144,ff); fclose(ff);
                   nfs=(int)n3; meta.tex_used|=1; } } }
-    VkPipelineShaderStageCreateInfo stg[2]={
-        {.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage=VK_SHADER_STAGE_VERTEX_BIT,.pName="main"},
-        {.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage=VK_SHADER_STAGE_FRAGMENT_BIT,.pName="main"}};
-    VkVertexInputBindingDescription vb[16]; VkVertexInputAttributeDescription va[16];
+    PipeDesc desc={0};
+    VkVertexInputBindingDescription* vb=desc.vb; VkVertexInputAttributeDescription* va=desc.va;
     uint32_t nva=0;
     for(uint32_t a=0;a<16;a++) if(used&(1u<<a)){
         VkFormat afmt; uint32_t astride;
@@ -1514,15 +1550,11 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf
             .format=afmt,.offset=0};
         nva++;
     }
-    VkPipelineVertexInputStateCreateInfo vin={.sType=VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-        .vertexBindingDescriptionCount=nva,.pVertexBindingDescriptions=vb,
-        .vertexAttributeDescriptionCount=nva,.pVertexAttributeDescriptions=va};
+    desc.nva=nva;
     VkPipelineInputAssemblyStateCreateInfo ia={.sType=VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         .topology=topo(prim),
         .primitiveRestartEnable=(g_rsx.restart_en&&(prim==6||prim==7||prim==3||prim==4))
                                 ?VK_TRUE:VK_FALSE};
-    VkPipelineViewportStateCreateInfo vpst={.sType=VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-        .viewportCount=1,.scissorCount=1};
     static int nodepth=-1, noblend=-1, nocull=-1;
     if(nodepth<0){ nodepth=config_advanced("PS3_RSX_NODEPTH")?1:0;
                    noblend=config_advanced("PS3_RSX_NOBLEND")?1:0;
@@ -1541,8 +1573,6 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf
         fprintf(stderr,"[RSXD] polygon offset enabled: slope=%g constant=%g "
                 "(x%g)\n",g_rsx.poly_offs_scale,g_rsx.poly_offs_bias,
                 zbias_scale()); } }
-    VkPipelineMultisampleStateCreateInfo ms={.sType=VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-        .rasterizationSamples=VK_SAMPLE_COUNT_1_BIT};
     VkPipelineDepthStencilStateCreateInfo ds={.sType=VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable=(g_rsx.depth_test&&!nodepth)?VK_TRUE:VK_FALSE,
         .depthWriteEnable=g_rsx.depth_mask?VK_TRUE:VK_FALSE,
@@ -1569,6 +1599,7 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf
         ba.blendEnable,(uint32_t)ba.srcColorBlendFactor,(uint32_t)ba.dstColorBlendFactor,
         (uint32_t)ba.colorBlendOp,(uint32_t)ba.srcAlphaBlendFactor,(uint32_t)ba.dstAlphaBlendFactor,
         (uint32_t)ba.alphaBlendOp,ba.colorWriteMask,(uint32_t)isf|(rt->layers>1?2u:0u),nva,(uint32_t)nvs,(uint32_t)nfs};
+    memcpy(desc.fixed,fixed,sizeof desc.fixed);
     uint64_t same=hash_wide(vs_spv,(size_t)nvs*4,0x9e3779b97f4a7c15ull);
     same=hash_wide(fs_spv,(size_t)nfs*4,same);
     same=hash_u32s(fixed,sizeof fixed/4,same);
@@ -1576,52 +1607,24 @@ static VkPipeline pipe_get(uint32_t prim, uint32_t attr_present_mask, const Surf
     same=hash_u32s((const uint32_t*)va,nva*sizeof va[0]/4,same);
     VkPipeline pipe=VK_NULL_HANDLE;
     for(int i=0;i<g_npipe;i++) if(g_pipe[i].same==same){ pipe=g_pipe[i].pipe; break; }
-    VkPipelineColorBlendStateCreateInfo cb={.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount=1,.pAttachments=&ba};
-    VkDynamicState dyn[3]={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_DEPTH_BIAS};
-    VkPipelineDynamicStateCreateInfo dst={.sType=VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        .dynamicStateCount=rs.depthBiasEnable?3:2,.pDynamicStates=dyn};
-    VkGraphicsPipelineCreateInfo pci={.sType=VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .stageCount=2,.pStages=stg,.pVertexInputState=&vin,
-        .pInputAssemblyState=&ia,.pViewportState=&vpst,
-        .pRasterizationState=&rs,.pMultisampleState=&ms,
-        .pDepthStencilState=&ds,.pColorBlendState=&cb,.pDynamicState=&dst,
-        .layout=g_playout,.renderPass=g_pass[isf][rt->layers-1],.subpass=0};
+    int kept=0;
+    if(!pipe){ pipe=ahead_same(same); kept=pipe!=VK_NULL_HANDLE; }
     if(!pipe){
         VkShaderModule vm=make_module(vs_spv,nvs), fm=make_module(fs_spv,nfs);
         if(!vm||!fm) return VK_NULL_HANDLE;
-        stg[0].module=vm; stg[1].module=fm;
-        VkResult r=vkCreateGraphicsPipelines(g_dev,pipe_cache(),1,&pci,NULL,&pipe);
+        VkResult r=pipe_make(&desc,vm,fm,&pipe);
         vkDestroyShaderModule(g_dev,vm,NULL); vkDestroyShaderModule(g_dev,fm,NULL);
         if(r){ fprintf(stderr,"[RSXD] pipeline create -> %d\n",(int)r); return VK_NULL_HANDLE; }
         InterlockedIncrement(&g_pcache_new);
         g_dppipenew++;
     }
-    int slot;
-    if(g_npipe<NPIPE) slot=g_npipe++;
-    else {
-        slot=0;
-        for(int i=1;i<NPIPE;i++)
-            if(g_pipe[i].last_use<g_pipe[slot].last_use) slot=i;
-        uint32_t ob=(uint32_t)g_pipe[slot].key&(NPIPEBUCK-1);
-        for(int* pp=&g_pipe_head[ob]; *pp; pp=&g_pipe[*pp-1].next)
-            if(*pp-1==slot){ *pp=g_pipe[slot].next; break; }
-        int shared=0;
-        for(int i=0;i<NPIPE;i++) if(i!=slot&&g_pipe[i].pipe==g_pipe[slot].pipe){ shared=1; break; }
-        if(shared) ;
-        else if(g_nretired<(int)(sizeof g_pipe_retired/sizeof g_pipe_retired[0]))
-            g_pipe_retired[g_nretired++]=g_pipe[slot].pipe;
-        else { cmd_submit();
-               vkDestroyPipeline(g_dev,g_pipe[slot].pipe,NULL); }
-        g_dppipeevict++;
-        { static int wn; if(wn++<8) fprintf(stderr,
-            "[RSXD] pipeline cache full (%d entries) - evicting LRU. If this "
-            "repeats, the working set exceeds NPIPE; raise it.\n",NPIPE); }
-    }
+    { AheadPipe rec={.key=h,.same=same,.used=used,.tex_used=meta.tex_used,.vtex_used=vtexu,.nconst=meta.nconst,.desc=desc};
+      ahead_note(&rec,vs_spv,(uint32_t)nvs,fs_spv,(uint32_t)nfs); }
+    int slot=pipe_slot();
     g_pipe[slot].key=h; g_pipe[slot].same=same; g_pipe[slot].pipe=pipe;
     g_pipe[slot].used_attrs=used; g_pipe[slot].tex_used=meta.tex_used;
     g_pipe[slot].vtex_used=vtexu; g_pipe[slot].nconst=meta.nconst;
-    g_pipe[slot].last_use=++g_pipe_clock;
+    g_pipe[slot].last_use=++g_pipe_clock; g_pipe[slot].kept=kept;
     g_pipe[slot].next=g_pipe_head[buck]; g_pipe_head[buck]=slot+1;
     *out_used_attrs=used;
     *out_tex_used=meta.tex_used;

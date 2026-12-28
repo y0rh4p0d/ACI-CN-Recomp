@@ -60,18 +60,6 @@ def check(blob, want, what):
                  "The EBOOT or firmware modules are not the versions this project targets." % (what, got, want))
 
 
-def write_reloc_images(path, images):
-    out = ["#include <stdint.h>"]
-    for name, blob in images:
-        out.append("const uint32_t %s_img_len = %du;" % (name, len(blob)))
-        out.append("const uint8_t %s_img[] = {" % name)
-        for i in range(0, len(blob), 16):
-            out.append(", ".join("0x%02x" % b for b in blob[i:i + 16]) + ",")
-        out.append("};")
-    with open(path, "w", newline="\n") as f:
-        f.write("\n".join(out) + "\n")
-
-
 def main():
     ap = argparse.ArgumentParser(description="Generate the recompiled sources in gen/ from your own game files.")
     ap.add_argument("--eboot", required=True, help="decrypted EBOOT.ELF of NPUB31347")
@@ -103,33 +91,18 @@ def main():
     for name, va in re.findall(r'\{(prx\d+_seg\d+),0x([0-9a-f]+)ull,0x[0-9a-f]+ull\}', segs_c):
         mem.add(int(va, 16), open(os.path.join(out, name + ".bin"), "rb").read())
 
-    images = []
-    reloc = {}
-    for row in csv.DictReader(open(os.path.join(GAME, "reloc_images.csv"))):
-        blob = bytearray(mem.read(int(row["address"], 16), int(row["length"], 16)))
-        for item in filter(None, row["set"].split(";")):
-            off, val = (int(x, 16) for x in item.split("="))
-            blob[off:off + 4] = struct.pack(">I", val)
-        blob = bytes(blob)
-        check(blob, row["sha1"], "SPU image " + row["name"])
-        images.append((row["name"], blob))
-        reloc[row["name"]] = blob
-    write_reloc_images(os.path.join(out, "spu_reloc_imgs.c"), images)
-
     rows = list(csv.DictReader(open(os.path.join(GAME, "spu_lifts.csv"))))
     with tempfile.TemporaryDirectory() as tmp:
         for k, row in enumerate(rows, 1):
             name = row["name"]
-            if row["source"].startswith("reloc:"):
-                blob = reloc[row["source"][6:]]
-            else:
-                blob = mem.read(int(row["address"], 16), int(row["length"], 16))
+            blob = mem.read(int(row["address"], 16), int(row["length"], 16))
             check(blob, row["sha1"], "SPU code for " + name)
             bin_path = os.path.join(tmp, name + ".bin")
             open(bin_path, "wb").write(blob)
             print("lifting SPU %2d/%d  %s" % (k, len(rows), name), flush=True)
             r = subprocess.run([lift, bin_path, os.path.join(out, "spu_body_%s.c" % name), name,
-                                "--raw", row["base"], row["entry"]], capture_output=True, text=True)
+                                "--raw", row["base"], row["entry"]] + (["--reloc"] if row["reloc"] == "1" else []),
+                               capture_output=True, text=True)
             if r.returncode:
                 sys.exit("error: spu-lift failed on %s\n%s" % (name, r.stderr))
 

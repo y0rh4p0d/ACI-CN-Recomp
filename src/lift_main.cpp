@@ -17,8 +17,8 @@ int main(int argc, char** argv){
     bool ok = is_elf ? elf.load(argv[1],err) : elf.load_raw(argv[1],start,err);
     if (!ok){ fprintf(stderr,"load: %s\n",err.c_str()); return 1; }
 
-    std::set<uint32_t> called;
-    std::string fn = lift_function(elf, start, end, called);
+    std::set<uint32_t> called; LiftNotes notes;
+    std::string fn = lift_function(elf, start, end, called, {}, notes);
 
     std::ofstream f(argv[4]);
     f << "#include \"ppu_runtime.h\"\n\n";

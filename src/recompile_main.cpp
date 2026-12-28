@@ -87,6 +87,7 @@ struct Mod {
     std::set<uint32_t> starts, called, missing;
     std::vector<std::string> bodies;
     std::vector<std::pair<uint32_t,uint32_t>> extents;
+    LiftNotes notes;
     uint64_t n_insn = 0;
 };
 
@@ -156,15 +157,15 @@ static void process_module(Mod& mod){
         std::set<uint32_t> bounds = starts;
         for (auto& kv : imp) bounds.insert(kv.first);
         mod.called.clear(); mod.bodies.clear(); mod.bodies.reserve(starts.size());
-        mod.extents.clear(); mod.extents.reserve(starts.size()); mod.n_insn=0;
+        mod.extents.clear(); mod.notes=LiftNotes(); mod.n_insn=0;
         for (uint32_t s : starts){
             auto nb = bounds.upper_bound(s);
             uint32_t e = (nb==bounds.end()) ? (uint32_t)elf.code_hi : *nb;
             if (e<=s || e-s > 0x20000) e = s+0x20000;
             if (e>elf.code_hi) e=(uint32_t)elf.code_hi;
             mod.n_insn += (e-s)/4;
-            mod.extents.emplace_back(s, e);
-            mod.bodies.push_back(lift_function(elf, s, e, mod.called, m.all_tocs));
+            mod.bodies.push_back(lift_function(elf, s, e, mod.called, m.all_tocs, mod.notes));
+            if (mod.notes.enter_anywhere) mod.extents.emplace_back(s, e);
         }
     };
     const int MAX_ROUNDS=16;
@@ -186,6 +187,9 @@ static void process_module(Mod& mod){
     fprintf(stderr,"[%s] %zu functions (%llu instrs), %zu imports, %zu missing\n",
             mod.path.c_str(), starts.size(),(unsigned long long)mod.n_insn,
             mod.imp.size(), mod.missing.size());
+    fprintf(stderr,"[%s] %zu jump tables (%zu match their bound), %zu unread, %zu waiting accesses\n",
+            mod.path.c_str(), mod.notes.tables, mod.notes.checked, mod.notes.unread.size(), mod.notes.waits);
+    for (uint32_t a : mod.notes.unread) fprintf(stderr,"  unread jump table at 0x%x\n", a);
 }
 
 struct AutoSpu { std::string fname, src; uint32_t entry; };
@@ -320,8 +324,14 @@ int main(int argc, char** argv){
         for (uint32_t a : mod.missing)
             if (!g_defined.count(a)) g_missing.insert(a);
 
+    size_t n_written=0, n_kept=0;
     auto W=[&](const std::string& name, const std::string& content){
-        std::ofstream f(out+"/"+name); f<<content;
+        std::string path=out+"/"+name;
+        {
+            std::ifstream old(path);
+            if (old){ std::stringstream text; text<<old.rdbuf(); if (text.str()==content){ n_kept++; return; } }
+        }
+        std::ofstream f(path); f<<content; n_written++;
     };
 
     {
@@ -375,10 +385,22 @@ int main(int argc, char** argv){
         for (uint32_t a: all) c += F("  {0x%x, sub_%x},\n", a, a);
         c += "};\n";
         c += "static const unsigned g_tab_n = sizeof(g_tab)/sizeof(g_tab[0]);\n";
-        c += R"(PPCFunc ppu_lookup(uint32_t a){
-  unsigned lo=0, hi=g_tab_n;
-  while(lo<hi){ unsigned mid=(lo+hi)/2; if(g_tab[mid].a<a) lo=mid+1; else hi=mid; }
-  if(lo<g_tab_n && g_tab[lo].a==a) return g_tab[lo].f;
+        c += R"(static PPCFunc* g_pages[0x10000];
+int ppu_lookup_init(void){
+  for(unsigned i=0;i<g_tab_n;i++){
+    PPCFunc** page=&g_pages[g_tab[i].a>>16];
+    if(!*page && !(*page=(PPCFunc*)calloc(0x4000,sizeof(PPCFunc)))) return 0;
+    (*page)[(g_tab[i].a&0xffff)>>2]=g_tab[i].f;
+  }
+  return 1;
+}
+static inline PPCFunc find_start(uint32_t a){
+  PPCFunc* page=g_pages[a>>16];
+  return page && !(a&3) ? page[(a&0xffff)>>2] : 0;
+}
+PPCFunc ppu_lookup(uint32_t a){
+  PPCFunc f=find_start(a);
+  if(f) return f;
   g_lookup_miss_ea=a; return sub_lookup_fallback;
 }
 )";
@@ -390,11 +412,11 @@ int main(int argc, char** argv){
             c += "\ntypedef struct { uint32_t a, e; PPCFunc f; } PPCExt;\n";
             c += "static const PPCExt g_ext[] = {\n";
             for (auto& kv : ext) c += F("  {0x%x, 0x%x, sub_%x},\n", kv.first, kv.second.first, kv.first);
-            c += "};\n";
-            c += "static const unsigned g_ext_n = sizeof(g_ext)/sizeof(g_ext[0]);\n";
+            c += "  {0xffffffffu, 0xffffffffu, 0},\n};\n";
+            c += "static const unsigned g_ext_n = sizeof(g_ext)/sizeof(g_ext[0])-1;\n";
             c += R"(PPCFunc ppu_lookup_ex(uint32_t a, PPUContext* ctx){
-  PPCFunc f = ppu_lookup(a);
-  if (f != sub_lookup_fallback) return f;
+  PPCFunc f = find_start(a);
+  if (f) return f;
   unsigned lo=0, hi=g_ext_n;
   while(lo<hi){ unsigned mid=(lo+hi)/2; if(g_ext[mid].a<=a) lo=mid+1; else hi=mid; }
   if (lo>0){
@@ -568,6 +590,7 @@ int main(void){
   }
   for(unsigned i=0;g_prx_segs[i].data;i++)
     memcpy(base + g_prx_segs[i].vaddr, g_prx_segs[i].data, g_prx_segs[i].size);
+  if(!ppu_lookup_init()){ fprintf(stderr,"alloc failed\n"); return 1; }
   ppu_rt_init(base, GUEST_SIZE);
   PPUContext ctx; memset(&ctx,0,sizeof ctx);
   ctx.r[1] = GUEST_SIZE - 0x100000;
@@ -596,5 +619,6 @@ int main(void){
             tot_fn,(unsigned long long)tot_insn,mods.size(),bridged,out.c_str());
     fprintf(stderr,"groups=%zu  entry_code=0x%x toc=0x%x\n", group_files.size(),
             mods[0].elf.r32((uint32_t)mods[0].elf.e_entry), mods[0].m.module_toc);
+    fprintf(stderr,"%zu files written, %zu already up to date\n", n_written, n_kept);
     return 0;
 }
