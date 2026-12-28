@@ -1,7 +1,6 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
-#include <immintrin.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -11,8 +10,6 @@ typedef union PPUVec {
     uint32_t u32[4];
     int32_t  s32[4];
     float    f32[4];
-    __m128i  i;
-    __m128   f;
 } PPUVec;
 
 typedef struct PPUContext {
@@ -32,7 +29,6 @@ typedef struct PPUContext {
 
 typedef void (*PPCFunc)(PPUContext*, uint8_t*);
 
-int     ppu_lookup_init(void);
 PPCFunc ppu_lookup(uint32_t addr);
 PPCFunc ppu_lookup_ex(uint32_t addr, PPUContext* ctx);
 
@@ -48,10 +44,7 @@ extern __declspec(thread) volatile uint32_t g_curfn;
 void ppu_dbg_bctr(PPUContext* ctx, uint32_t addr);
 extern volatile int g_trace_n;
 void ppu_trace_hit(uint32_t addr, PPUContext* ctx);
-#define PPU_CURFN(a)        (g_curfn=(a), (void)(__builtin_expect(g_trace_n,0) ? (ppu_trace_hit((a),ctx),0) : 0))
-#define PPU_ENTER(a)        do{ __builtin_assume_separate_storage(ctx,base); PPU_CURFN(a); }while(0)
-#define PPU_LWSYNC()        __atomic_signal_fence(__ATOMIC_SEQ_CST)
-#define PPU_SYNC()          _mm_mfence()
+#define PPU_CURFN(a)        (g_curfn=(a), (void)(g_trace_n ? (ppu_trace_hit((a),ctx),0) : 0))
 #ifdef PPU_TRACE
   #define PPU_DBG_BCTR(c,a)   ppu_dbg_bctr((c),(a))
 #else
@@ -77,52 +70,6 @@ static inline float  PPU_LFS(uint8_t* b, uint32_t ea){ uint32_t u=PPU_LW(b,ea); 
 static inline double PPU_LFD(uint8_t* b, uint32_t ea){ uint64_t u=PPU_LD(b,ea); double f; memcpy(&f,&u,8); return f; }
 static inline void   PPU_STFS(uint8_t* b, uint32_t ea, float f){ uint32_t u; memcpy(&u,&f,4); PPU_STW(b,ea,u); }
 static inline void   PPU_STFD(uint8_t* b, uint32_t ea, double f){ uint64_t u; memcpy(&u,&f,8); PPU_STD(b,ea,u); }
-
-typedef volatile uint16_t __attribute__((aligned(1),may_alias)) PPUWait16;
-typedef volatile uint32_t __attribute__((aligned(1),may_alias)) PPUWait32;
-typedef volatile uint64_t __attribute__((aligned(1),may_alias)) PPUWait64;
-typedef volatile __m128i  __attribute__((aligned(1),may_alias)) PPUWait128;
-static inline uint8_t  PPU_LB_V(uint8_t* b, uint32_t ea){ return *(volatile uint8_t*)(b+ea); }
-static inline uint16_t PPU_LH_V(uint8_t* b, uint32_t ea){ return __builtin_bswap16(*(PPUWait16*)(b+ea)); }
-static inline uint32_t PPU_LW_V(uint8_t* b, uint32_t ea){ return __builtin_bswap32(*(PPUWait32*)(b+ea)); }
-static inline uint64_t PPU_LD_V(uint8_t* b, uint32_t ea){ return __builtin_bswap64(*(PPUWait64*)(b+ea)); }
-static inline void PPU_STB_V(uint8_t* b, uint32_t ea, uint8_t  v){ *(volatile uint8_t*)(b+ea)=v; }
-static inline void PPU_STH_V(uint8_t* b, uint32_t ea, uint16_t v){ *(PPUWait16*)(b+ea)=__builtin_bswap16(v); }
-static inline void PPU_STW_V(uint8_t* b, uint32_t ea, uint32_t v){ *(PPUWait32*)(b+ea)=__builtin_bswap32(v); }
-static inline void PPU_STD_V(uint8_t* b, uint32_t ea, uint64_t v){ *(PPUWait64*)(b+ea)=__builtin_bswap64(v); }
-static inline float  PPU_LFS_V(uint8_t* b, uint32_t ea){ uint32_t u=PPU_LW_V(b,ea); float f; memcpy(&f,&u,4); return f; }
-static inline double PPU_LFD_V(uint8_t* b, uint32_t ea){ uint64_t u=PPU_LD_V(b,ea); double f; memcpy(&f,&u,8); return f; }
-static inline void   PPU_STFS_V(uint8_t* b, uint32_t ea, float f){ uint32_t u; memcpy(&u,&f,4); PPU_STW_V(b,ea,u); }
-static inline void   PPU_STFD_V(uint8_t* b, uint32_t ea, double f){ uint64_t u; memcpy(&u,&f,8); PPU_STD_V(b,ea,u); }
-
-#define PPU_BYTES_ _mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12)
-static inline __m128i ppu_swap_(__m128i v){ return _mm_shuffle_epi8(v,PPU_BYTES_); }
-static inline __m128i ppu_shl_(__m128i raw, uint32_t n){
-    return _mm_shuffle_epi8(raw,_mm_add_epi8(PPU_BYTES_,_mm_set1_epi8((char)(n+0x70))));
-}
-static inline __m128i ppu_shr_(__m128i raw, uint32_t n){
-    return _mm_shuffle_epi8(raw,_mm_sub_epi8(PPU_BYTES_,_mm_set1_epi8((char)n)));
-}
-static inline void PPU_LVX(PPUVec* d, uint8_t* b, uint32_t ea){ d->i=ppu_swap_(_mm_loadu_si128((const __m128i*)(b+(ea&~15u)))); }
-static inline void PPU_STVX(const PPUVec* s, uint8_t* b, uint32_t ea){ _mm_storeu_si128((__m128i*)(b+(ea&~15u)),ppu_swap_(s->i)); }
-static inline void PPU_LVLX(PPUVec* d, uint8_t* b, uint32_t ea){ d->i=ppu_shl_(_mm_loadu_si128((const __m128i*)(b+(ea&~15u))),ea&15); }
-static inline void PPU_LVRX(PPUVec* d, uint8_t* b, uint32_t ea){ d->i=ppu_shr_(_mm_loadu_si128((const __m128i*)(b+(ea&~15u))),16-(ea&15)); }
-static inline void PPU_LVX_V(PPUVec* d, uint8_t* b, uint32_t ea){ d->i=ppu_swap_(*(PPUWait128*)(b+(ea&~15u))); }
-static inline void PPU_STVX_V(const PPUVec* s, uint8_t* b, uint32_t ea){ *(PPUWait128*)(b+(ea&~15u))=ppu_swap_(s->i); }
-static inline void PPU_LVLX_V(PPUVec* d, uint8_t* b, uint32_t ea){ d->i=ppu_shl_(*(PPUWait128*)(b+(ea&~15u)),ea&15); }
-static inline void PPU_LVRX_V(PPUVec* d, uint8_t* b, uint32_t ea){ d->i=ppu_shr_(*(PPUWait128*)(b+(ea&~15u)),16-(ea&15)); }
-
-static inline double ppu_bits_(uint64_t u){ double d; memcpy(&d,&u,8); return d; }
-static inline double ppu_fctiw(double b, int toward_zero){
-    int32_t v = toward_zero ? _mm_cvttsd_si32(_mm_set_sd(b)) : _mm_cvtsd_si32(_mm_set_sd(b));
-    if (v==(-2147483647-1) && b>0) v=2147483647;
-    return ppu_bits_((uint32_t)v);
-}
-static inline double ppu_fctid(double b, int toward_zero){
-    int64_t v = toward_zero ? _mm_cvttsd_si64(_mm_set_sd(b)) : _mm_cvtsd_si64(_mm_set_sd(b));
-    if (v==(-9223372036854775807ll-1) && b>0) v=9223372036854775807ll;
-    return ppu_bits_((uint64_t)v);
-}
 
 static inline void ppu_setcrf_s(PPUContext* c, int n, int64_t a, int64_t b){
     c->cr[n] = (uint8_t)((a<b?8:a>b?4:2) | (c->so?1:0));
@@ -161,71 +108,23 @@ static inline void ppu_vsb(PPUVec* v, int j, uint8_t b){
     v->u32[j>>2] = (v->u32[j>>2] & ~m) | ((uint32_t)b<<sh);
 }
 static inline void ppu_vperm(PPUVec* d, const PPUVec* a, const PPUVec* b, const PPUVec* c){
-    __m128i at=_mm_xor_si128(_mm_and_si128(c->i,_mm_set1_epi8(15)),_mm_set1_epi8(3));
-    d->i=_mm_blendv_epi8(_mm_shuffle_epi8(a->i,at),_mm_shuffle_epi8(b->i,at),_mm_slli_epi16(c->i,3));
+    PPUVec r;
+    for (int i=0;i<16;i++){ int s = ppu_vb(c,i) & 0x1F; ppu_vsb(&r,i, s<16?ppu_vb(a,s):ppu_vb(b,s-16)); }
+    *d = r;
 }
-#define ppu_vsldoi(d,a,b,n) ((d)->i=ppu_swap_(_mm_alignr_epi8(ppu_swap_((b)->i),ppu_swap_((a)->i),(n))))
-static inline void ppu_lvsl(PPUVec* d, uint32_t ea){ d->i=_mm_add_epi8(PPU_BYTES_,_mm_set1_epi8((char)(ea&15))); }
-static inline void ppu_lvsr(PPUVec* d, uint32_t ea){ d->i=_mm_add_epi8(PPU_BYTES_,_mm_set1_epi8((char)(16-(ea&15)))); }
+static inline void ppu_vsldoi(PPUVec* d, const PPUVec* a, const PPUVec* b, int shb){
+    PPUVec r;
+    for (int i=0;i<16;i++){ int s=i+shb; ppu_vsb(&r,i, s<16?ppu_vb(a,s):ppu_vb(b,s-16)); }
+    *d = r;
+}
+static inline void ppu_lvsl(PPUVec* d, uint32_t ea){ int sh=ea&0xF; for(int i=0;i<16;i++) ppu_vsb(d,i,(uint8_t)(sh+i)); }
+static inline void ppu_lvsr(PPUVec* d, uint32_t ea){ int sh=ea&0xF; for(int i=0;i<16;i++) ppu_vsb(d,i,(uint8_t)(16-sh+i)); }
 
-#define PPU_VI2(name,op) static inline void ppu_##name(PPUVec* d, const PPUVec* a, const PPUVec* b){ d->i=op(a->i,b->i); }
-#define PPU_VF2(name,op) static inline void ppu_##name(PPUVec* d, const PPUVec* a, const PPUVec* b){ d->f=op(a->f,b->f); }
-#define PPU_VFLIP(name,op,top) static inline void ppu_##name(PPUVec* d, const PPUVec* a, const PPUVec* b){ d->i=op(_mm_xor_si128(a->i,top),_mm_xor_si128(b->i,top)); }
-PPU_VI2(vaddubm,_mm_add_epi8)   PPU_VI2(vadduhm,_mm_add_epi16)  PPU_VI2(vadduwm,_mm_add_epi32)
-PPU_VI2(vsububm,_mm_sub_epi8)   PPU_VI2(vsubuhm,_mm_sub_epi16)  PPU_VI2(vsubuwm,_mm_sub_epi32)
-PPU_VI2(vaddubs,_mm_adds_epu8)  PPU_VI2(vadduhs,_mm_adds_epu16) PPU_VI2(vaddsbs,_mm_adds_epi8) PPU_VI2(vaddshs,_mm_adds_epi16)
-PPU_VI2(vsububs,_mm_subs_epu8)  PPU_VI2(vsubuhs,_mm_subs_epu16) PPU_VI2(vsubsbs,_mm_subs_epi8) PPU_VI2(vsubshs,_mm_subs_epi16)
-PPU_VI2(vavgub,_mm_avg_epu8)    PPU_VI2(vavguh,_mm_avg_epu16)
-PPU_VI2(vmaxub,_mm_max_epu8)    PPU_VI2(vmaxuh,_mm_max_epu16)   PPU_VI2(vmaxuw,_mm_max_epu32)
-PPU_VI2(vmaxsb,_mm_max_epi8)    PPU_VI2(vmaxsh,_mm_max_epi16)   PPU_VI2(vmaxsw,_mm_max_epi32)
-PPU_VI2(vminub,_mm_min_epu8)    PPU_VI2(vminuh,_mm_min_epu16)   PPU_VI2(vminuw,_mm_min_epu32)
-PPU_VI2(vminsb,_mm_min_epi8)    PPU_VI2(vminsh,_mm_min_epi16)   PPU_VI2(vminsw,_mm_min_epi32)
-PPU_VI2(vand,_mm_and_si128)     PPU_VI2(vor,_mm_or_si128)       PPU_VI2(vxor,_mm_xor_si128)
-PPU_VI2(vcmpequb,_mm_cmpeq_epi8) PPU_VI2(vcmpequh,_mm_cmpeq_epi16) PPU_VI2(vcmpequw,_mm_cmpeq_epi32)
-PPU_VI2(vcmpgtsb,_mm_cmpgt_epi8) PPU_VI2(vcmpgtsh,_mm_cmpgt_epi16) PPU_VI2(vcmpgtsw,_mm_cmpgt_epi32)
-PPU_VFLIP(vcmpgtub,_mm_cmpgt_epi8,_mm_set1_epi8((char)0x80))
-PPU_VFLIP(vcmpgtuh,_mm_cmpgt_epi16,_mm_set1_epi16((short)0x8000))
-PPU_VFLIP(vcmpgtuw,_mm_cmpgt_epi32,_mm_set1_epi32((int)0x80000000u))
-PPU_VI2(vmrghw,_mm_unpacklo_epi32) PPU_VI2(vmrglw,_mm_unpackhi_epi32)
-PPU_VF2(vaddfp,_mm_add_ps) PPU_VF2(vsubfp,_mm_sub_ps) PPU_VF2(vmaxfp,_mm_max_ps) PPU_VF2(vminfp,_mm_min_ps)
-PPU_VF2(vcmpeqfp,_mm_cmpeq_ps) PPU_VF2(vcmpgtfp,_mm_cmpgt_ps) PPU_VF2(vcmpgefp,_mm_cmpge_ps)
-#undef PPU_VI2
-#undef PPU_VF2
-#undef PPU_VFLIP
-static inline void ppu_vandc(PPUVec* d, const PPUVec* a, const PPUVec* b){ d->i=_mm_andnot_si128(b->i,a->i); }
-static inline void ppu_vnor(PPUVec* d, const PPUVec* a, const PPUVec* b){ d->i=_mm_xor_si128(_mm_or_si128(a->i,b->i),_mm_set1_epi32(-1)); }
-static inline void ppu_vsel(PPUVec* d, const PPUVec* a, const PPUVec* b, const PPUVec* c){ d->i=_mm_or_si128(_mm_andnot_si128(c->i,a->i),_mm_and_si128(c->i,b->i)); }
-static inline void ppu_vmaddfp(PPUVec* d, const PPUVec* a, const PPUVec* b, const PPUVec* c){ d->f=_mm_fmadd_ps(a->f,c->f,b->f); }
-static inline void ppu_vnmsubfp(PPUVec* d, const PPUVec* a, const PPUVec* b, const PPUVec* c){ d->f=_mm_fnmadd_ps(a->f,c->f,b->f); }
-static inline void ppu_vslw(PPUVec* d, const PPUVec* a, const PPUVec* b){ d->i=_mm_sllv_epi32(a->i,_mm_and_si128(b->i,_mm_set1_epi32(31))); }
-static inline void ppu_vsrw(PPUVec* d, const PPUVec* a, const PPUVec* b){ d->i=_mm_srlv_epi32(a->i,_mm_and_si128(b->i,_mm_set1_epi32(31))); }
-static inline void ppu_vsraw(PPUVec* d, const PPUVec* a, const PPUVec* b){ d->i=_mm_srav_epi32(a->i,_mm_and_si128(b->i,_mm_set1_epi32(31))); }
-static inline void ppu_vmrghb(PPUVec* d, const PPUVec* a, const PPUVec* b){ d->i=ppu_swap_(_mm_unpacklo_epi8(ppu_swap_(a->i),ppu_swap_(b->i))); }
-static inline void ppu_vmrglb(PPUVec* d, const PPUVec* a, const PPUVec* b){ d->i=ppu_swap_(_mm_unpackhi_epi8(ppu_swap_(a->i),ppu_swap_(b->i))); }
-static inline void ppu_vmrghh(PPUVec* d, const PPUVec* a, const PPUVec* b){ d->i=ppu_swap_(_mm_unpacklo_epi16(ppu_swap_(a->i),ppu_swap_(b->i))); }
-static inline void ppu_vmrglh(PPUVec* d, const PPUVec* a, const PPUVec* b){ d->i=ppu_swap_(_mm_unpackhi_epi16(ppu_swap_(a->i),ppu_swap_(b->i))); }
-static inline uint8_t ppu_vcr6(const PPUVec* v){ int m=_mm_movemask_epi8(v->i); return (uint8_t)(m==0xffff?8:m==0?2:0); }
-static inline void ppu_vspltb(PPUVec* d, const PPUVec* b, int n){ d->i=_mm_shuffle_epi8(b->i,_mm_set1_epi8((char)((n&15)^3))); }
-static inline void ppu_vsplth(PPUVec* d, const PPUVec* b, int n){ int k=((n&7)^1)*2; d->i=_mm_shuffle_epi8(b->i,_mm_set1_epi16((short)(k|(k+1)<<8))); }
-static inline void ppu_vspltw(PPUVec* d, const PPUVec* b, int n){ d->i=_mm_set1_epi32((int)b->u32[n&3]); }
-static inline void ppu_vspltisb(PPUVec* d, int v){ d->i=_mm_set1_epi8((char)v); }
-static inline void ppu_vspltish(PPUVec* d, int v){ d->i=_mm_set1_epi16((short)v); }
-static inline void ppu_vspltisw(PPUVec* d, int v){ d->i=_mm_set1_epi32(v); }
-static inline void ppu_vrefp(PPUVec* d, const PPUVec* b){ d->f=_mm_div_ps(_mm_set1_ps(1.0f),b->f); }
-static inline void ppu_vrsqrtefp(PPUVec* d, const PPUVec* b){ d->f=_mm_div_ps(_mm_set1_ps(1.0f),_mm_sqrt_ps(b->f)); }
-static inline void ppu_vrfin(PPUVec* d, const PPUVec* b){ d->f=_mm_round_ps(b->f,_MM_FROUND_TO_NEAREST_INT|_MM_FROUND_NO_EXC); }
-static inline void ppu_vrfiz(PPUVec* d, const PPUVec* b){ d->f=_mm_round_ps(b->f,_MM_FROUND_TO_ZERO|_MM_FROUND_NO_EXC); }
-static inline void ppu_vrfip(PPUVec* d, const PPUVec* b){ d->f=_mm_round_ps(b->f,_MM_FROUND_TO_POS_INF|_MM_FROUND_NO_EXC); }
-static inline void ppu_vrfim(PPUVec* d, const PPUVec* b){ d->f=_mm_round_ps(b->f,_MM_FROUND_TO_NEG_INF|_MM_FROUND_NO_EXC); }
-static inline void ppu_vcfsx(PPUVec* d, const PPUVec* b, int n){ d->f=_mm_mul_ps(_mm_cvtepi32_ps(b->i),_mm_set1_ps(1.0f/(float)(1u<<n))); }
-static inline void ppu_vcfux(PPUVec* d, const PPUVec* b, int n){ for(int k=0;k<4;k++) d->f32[k]=(float)b->u32[k]/(float)(1u<<n); }
-static inline void ppu_vctsxs(PPUVec* d, const PPUVec* b, int n){
-    __m128 v=_mm_mul_ps(b->f,_mm_set1_ps((float)(1u<<n)));
-    __m128i high=_mm_castps_si128(_mm_cmpge_ps(v,_mm_set1_ps(2147483648.0f))), number=_mm_castps_si128(_mm_cmpord_ps(v,v));
-    d->i=_mm_and_si128(_mm_xor_si128(_mm_cvttps_epi32(v),high),number);
-}
-static inline void ppu_vctuxs(PPUVec* d, const PPUVec* b, int n){
-    for(int k=0;k<4;k++){ double v=(double)b->f32[k]*(double)(1u<<n); d->u32[k]=!(v>0)?0u:v>=4294967295.0?0xFFFFFFFFu:(uint32_t)v; }
+static inline float ppu_satf2i(float f, int* ovf){
+    double d=(double)f;
+    if (d > 2147483647.0){ *ovf=1; return 2147483647.0f; }
+    if (d < -2147483648.0){ *ovf=1; return -2147483648.0f; }
+    return f;
 }
 
 static inline uint16_t ppu_vh(const PPUVec* v, int j){
@@ -384,10 +283,12 @@ static inline void ppu_vsum4shs(PPUVec* d, const PPUVec* a, const PPUVec* b){
         r.s32[j]=ppu_satsw(s); } *d=r;
 }
 static inline void ppu_vslo(PPUVec* d, const PPUVec* a, const PPUVec* b){
-    d->i=ppu_shl_(ppu_swap_(a->i),(b->u32[3]>>3)&15);
+    int sh=(ppu_vb(b,15)>>3)&0xF; PPUVec r;
+    for(int i=0;i<16;i++) ppu_vsb(&r,i,(i+sh<16)?ppu_vb(a,i+sh):0); *d=r;
 }
 static inline void ppu_vsro(PPUVec* d, const PPUVec* a, const PPUVec* b){
-    d->i=ppu_shr_(ppu_swap_(a->i),(b->u32[3]>>3)&15);
+    int sh=(ppu_vb(b,15)>>3)&0xF; PPUVec r;
+    for(int i=0;i<16;i++) ppu_vsb(&r,i,(i-sh>=0)?ppu_vb(a,i-sh):0); *d=r;
 }
 static inline void ppu_vsl(PPUVec* d, const PPUVec* a, const PPUVec* b){
     int sh=ppu_vb(b,15)&7; PPUVec r;

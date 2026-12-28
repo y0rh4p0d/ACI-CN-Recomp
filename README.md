@@ -12,7 +12,7 @@ No game code or data is in this repository. You need your own copy of the game a
 
 - The campaign boots, plays and moves between missions.
 - Renders at the game's native resolution by default, with optional internal resolution scaling.
-- Shaders are converted the first time they are used, so expect small hitches in new scenes. The game remembers them and prepares them in the background the next time it starts.
+- Shaders are converted the first time they are used, so expect small hitches in new scenes.
 - Progress is not saved between sessions yet.
 - Multiplayer modes don't work.
 - Windows only.
@@ -77,7 +77,7 @@ cmake -S gen -B gen/build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_C
 ninja -C gen/build
 ```
 
-This is the long step: a few minutes on a 12-thread CPU. When it finishes you have `gen\build\game.exe` with `SDL3.dll` next to it.
+This is the long step: around 10 to 15 minutes on a 12-thread CPU. The SPU job files take the longest. When it finishes you have `gen\build\game.exe` with `SDL3.dll` next to it.
 
 ## Running
 
@@ -124,7 +124,6 @@ A few settings in `config.ini`:
 | `[Video] FrameRateLimit` | Rendered frames per second, from `30` to `240`. Defaults to `30`, which uses the original pacing |
 | `[Video] AnisotropicFiltering` | `1` (off) to `16`. Higher values keep the ground sharp when seen from a low angle |
 | `[Video] ShowFps` | `1` displays the frame rate in the upper right corner |
-| `[Video] PrepareShaders` | `1` prepares the shaders seen in earlier sessions when the game starts and is the default. `0` turns this off |
 | `[VR] Enabled` | `1` plays on a VR headset. See [VR](#vr) |
 | `[Advanced] PROF` | Set to `1` to enable the profiler. F7 starts and stops a recording in `out/` |
 

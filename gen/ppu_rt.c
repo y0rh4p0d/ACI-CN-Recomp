@@ -1089,7 +1089,7 @@ static void trace_init(void){
 }
 extern void spu_rt_set_mainmem(uint8_t* base, uint64_t size);
 static void fs_cleanup(void);
-static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls, int32_t* bias);
+static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls);
 static int spu_intr_route(SpuThread* st, uint32_t intr, uint32_t data1);
 static DWORD WINAPI dump_thread(LPVOID p);
 static volatile uint32_t g_watch_page = 0;
@@ -2001,6 +2001,28 @@ static void (*spu_body_for(uint32_t entry))(SPUContext*){
         if (g_spu_bodies[i].entry==entry) return g_spu_bodies[i].fn;
     return 0;
 }
+extern void spu_job_4291da02_full(SPUContext*);
+extern void spu_job_42a86002_full(SPUContext*);
+extern void spu_job_42990002_full(SPUContext*);
+extern void spu_job_429d1e02_full(SPUContext*);
+extern const uint8_t spu_job_4291da02_img[]; extern const uint32_t spu_job_4291da02_img_len;
+extern const uint8_t spu_job_42a86002_img[]; extern const uint32_t spu_job_42a86002_img_len;
+extern const uint8_t spu_job_42990002_img[]; extern const uint32_t spu_job_42990002_img_len;
+extern const uint8_t spu_job_429d1e02_img[]; extern const uint32_t spu_job_429d1e02_img_len;
+
+typedef struct {
+    const char*    name;
+    const uint8_t* img;
+    uint32_t       img_base;
+    uint32_t       lift_base, size;
+    SpuBodyFn      fn;
+} SpuRelocJob;
+static const SpuRelocJob g_reloc_jobs[] = {
+    {"4291da02", spu_job_4291da02_img, 0x0a800, 0x3d000, 0x0aa0, spu_job_4291da02_full},
+    {"429d1e02", spu_job_429d1e02_img, 0x1fc00, 0x3e000, 0x0fa0, spu_job_429d1e02_full},
+};
+#define N_RELOC_JOBS (sizeof g_reloc_jobs / sizeof g_reloc_jobs[0])
+
 static uint32_t jobimg_diff(const uint8_t* st, const uint8_t* ref,
                             uint32_t lo, uint32_t hi, uint32_t delta, uint32_t delta2){
     for (uint32_t o = lo; o < hi; ){
@@ -2016,6 +2038,70 @@ static uint32_t jobimg_diff(const uint8_t* st, const uint8_t* ref,
     }
     return 0xffffffffu;
 }
+static struct { const uint8_t* ls; uint32_t base, moff; } g_reloc_miss[N_RELOC_JOBS];
+
+static int reloc_verify(unsigned ji, const SpuRelocJob* j, uint32_t b, const uint8_t* ls){
+    uint32_t n = j->size;
+    uint32_t d1 = b - j->img_base, d2 = b;
+    if (g_reloc_miss[ji].ls == ls && g_reloc_miss[ji].base == b){
+        uint32_t o = g_reloc_miss[ji].moff & ~3u;
+        uint32_t e = o + 16 <= n ? o + 16 : n;
+        if (jobimg_diff(ls + b, j->img, o, e, d1, d2) != 0xffffffffu) return 0;
+    }
+    uint32_t bad = n < 0x20 ? jobimg_diff(ls+b, j->img, 0, n, 0, 0)
+                            : jobimg_diff(ls+b, j->img, 0, 0x20, 0, 0);
+    if (bad == 0xffffffffu && n > 0x70)
+        bad = jobimg_diff(ls + b, j->img, 0x60, n - 0x10, d1, d2);
+    if (bad != 0xffffffffu){
+        g_reloc_miss[ji].ls = ls; g_reloc_miss[ji].base = b; g_reloc_miss[ji].moff = bad;
+        return 0;
+    }
+    if (g_reloc_miss[ji].ls == ls && g_reloc_miss[ji].base == b) g_reloc_miss[ji].ls = 0;
+    return 1;
+}
+
+static uint32_t reloc_find_base(unsigned ji, const SpuRelocJob* j, uint32_t pc, const uint8_t* ls){
+    if (pc >= 0x32000u) return 0;
+    for (uint32_t b = pc & ~0x3ffu; pc - b < j->size; b -= 0x400u){
+        if (memcmp(ls + b, j->img, 16) == 0 && reloc_verify(ji, j, b, ls)) return b;
+        if (b < 0x4c00u) break;
+    }
+    return 0;
+}
+int spu_reloc_hit(uint32_t pc, const uint8_t* ls){
+    for (unsigned i = 0; i < N_RELOC_JOBS; i++)
+        if (reloc_find_base(i, &g_reloc_jobs[i], pc, ls)) return 1;
+    return 0;
+}
+static void reloc_run(int idx, SPUContext* c){
+    const SpuRelocJob* j = &g_reloc_jobs[idx];
+    uint32_t b = reloc_find_base((unsigned)idx, j, c->pc, (const uint8_t*)c->ls);
+    if (!b){ spu_interp(c); return; }
+    { static volatile long nrd; long k = InterlockedIncrement(&nrd);
+      if (k <= 32 || (k % 4096) == 0)
+          fprintf(stderr, "[SPU-RELOC] %lu %s base=0x%x pc=0x%x (n=%ld)\n",
+                  (unsigned long)GetTickCount(), j->name, b, c->pc, k); }
+    { int32_t d = (int32_t)(b - j->lift_base);
+      c->pc      = (uint32_t)((int32_t)c->pc - d);
+      c->pc_bias = d;
+      j->fn(c);
+      c->pc_bias = 0;
+      if (c->pc >= j->lift_base && c->pc <= j->lift_base + j->size)
+          c->pc = (uint32_t)((int32_t)c->pc + d);
+      if (c->pc < 0x400u){
+          static volatile long nbad;
+          if (InterlockedIncrement(&nbad) <= 16)
+              fprintf(stderr,"[SPU-RELOC] %s BAD EXIT pc=0x%x (base=0x%x "
+                      "lift=0x%x d=%d r0=0x%x r3=0x%x) - lifted body left pc in "
+                      "the reserved area; the SPU is about to stop-0 and the "
+                      "machine will hang\n",
+                      j->name, c->pc, b, j->lift_base, (int)d,
+                      (unsigned)c->r[0].w[0], (unsigned)c->r[3].w[0]);
+      } }
+}
+static void reloc_run_0(SPUContext* c){ reloc_run(0, c); }
+static void reloc_run_1(SPUContext* c){ reloc_run(1, c); }
+static const SpuBodyFn g_reloc_fns[] = { reloc_run_0, reloc_run_1 };
 
 #define JOBFP_LEN 0x12c
 #define JOBFP_N   128
@@ -2026,13 +2112,13 @@ static void jobfp_read(const uint8_t* ls, uint32_t base, uint8_t* fp){
     memcpy(fp + 0x20, ls + base + 0x30, 0x0c);
     memcpy(fp + 0x2c, ls + base + 0x60, 0x100);
 }
-static int spu_job_has_header(const SpuJob* job){
-    return (uint64_t)job->ea + 0x44 <= g_size && memcmp(g_base + job->ea + 0x30, "JOBCRT", 6) == 0;
-}
-static int spu_job_verify(const SpuJob* job, const uint8_t* ls, uint32_t base){
-    uint32_t ea = job->ea, code_end = job->code_end;
-    SpuBodyFn fn = job->fn;
-    if (base + 0x160 > 0x40000) return 0;
+int spu_jobbody_verify(void (*fn)(SPUContext*), const uint8_t* ls, uint32_t base){
+    uint32_t ea = 0, code_end = 0;
+    for (unsigned i = 0; i < g_spu_njob_guest; i++)
+        if (g_spu_job_guest[i].fn == fn){ ea = g_spu_job_guest[i].ea;
+                                          code_end = g_spu_job_guest[i].code_end; break; }
+    if (!ea) return 1;
+    if (base + 0x160 > 0x40000 || memcmp(ls + base + 0x30, "JOBCRT", 6) != 0) return 1;
     {
         uint8_t fp[JOBFP_LEN]; jobfp_read(ls, base, fp);
         int neg = 0;
@@ -2047,19 +2133,15 @@ static int spu_job_verify(const SpuJob* job, const uint8_t* ls, uint32_t base){
     uint32_t img = (uint32_t)ls[base+0x40]<<24 | ls[base+0x41]<<16 | ls[base+0x42]<<8 | ls[base+0x43];
     uint32_t head = img > base && img - base <= 0x30000 ? img - base
                   : img <= 0x30000 ? img : 0;
-    int header = spu_job_has_header(job);
-    int unknown = !header || head < 0x80 || base + head > 0x40000;
-    if (unknown) head = header ? 0x30000 : job->range[1] - job->range[0];
-    if (header){
-        uint32_t gt = (uint32_t)g_base[ea+0x3c]<<24 | g_base[ea+0x3d]<<16 |
+    if (head < 0x80 || base + head > 0x40000) return 1;
+    {   uint32_t gt = (uint32_t)g_base[ea+0x3c]<<24 | g_base[ea+0x3d]<<16 |
                       g_base[ea+0x3e]<<8 | g_base[ea+0x3f];
         uint32_t gi = (uint32_t)g_base[ea+0x40]<<24 | g_base[ea+0x41]<<16 |
                       g_base[ea+0x42]<<8 | g_base[ea+0x43];
         if (gi >= 0x80 && gi <= gt && gt <= 0x30000 && head > gi) head = gi;
         else if (gt >= 0x80 && gt <= 0x30000 && head > gt) head = gt; }
     if (code_end >= 0x80 && head > code_end + 0x10) head = code_end + 0x10;
-    if (unknown) head = head / 4 * 3;
-    if (base + head > 0x40000 || (uint64_t)ea + head > g_size) return 0;
+    if ((uint64_t)ea + head > g_size) return 0;
     {
         int ok = memcmp(ls + base, g_base + ea, 0x20) == 0 &&
                  jobimg_diff(ls + base, g_base + ea, 0x60, head - 0x10, base, base) == 0xffffffffu;
@@ -2124,88 +2206,74 @@ static int spu_rawbody_ok(SpuBodyFn fn, const uint8_t* ls){
     return 1;
 }
 
-static uint32_t spu_job_size(unsigned i){
-    static uint32_t size[64];
-    if (i < 64 && size[i]) return size[i];
-    const SpuJob* j = &g_spu_jobs[i];
-    uint32_t n = j->range[1] - j->range[0];
-    if (spu_job_has_header(j)){
-        uint32_t tot = PPU_LW(g_base, j->ea + 0x3c), img = PPU_LW(g_base, j->ea + 0x40);
-        if (img >= 0x80 && img <= tot && tot <= 0x40000 && img < n) n = img;
-    }
-    if (i < 64) size[i] = n;
-    return n;
-}
-static int spu_job_starts_bare(const uint8_t* at){
-    static uint32_t first[8]; static volatile LONG count = -1;
-    if (count < 0){
-        LONG n = 0;
-        for (unsigned i = 0; i < g_spu_njobs && n < 8; i++)
-            if (!spu_job_has_header(&g_spu_jobs[i])) memcpy(&first[n++], g_spu_jobs[i].sig, 4);
-        InterlockedExchange(&count, n);
-    }
-    uint32_t word; memcpy(&word, at, 4);
-    for (LONG k = 0; k < count; k++) if (first[k] == word) return 1;
-    return 0;
-}
-static int spu_job_find(uint32_t pc, const uint8_t* ls, uint32_t* base){
-    uint32_t inner[8]; unsigned ninner = 0;
-    for (uint32_t b = pc & 0x3fe00u; b >= 0x400 && pc - b < 0x30000; b -= 0x200){
-        int header = memcmp(ls + b + 0x30, "JOBCRT", 6) == 0;
-        if (!header && !spu_job_starts_bare(ls + b)) continue;
-        for (unsigned i = 0; i < g_spu_njobs; i++){
-            const SpuJob* j = &g_spu_jobs[i];
-            if (memcmp(ls + b, j->sig, 16) != 0 || pc - b >= spu_job_size(i)) continue;
-            if (spu_job_has_header(j) != header) continue;
-            int own = 1;
-            for (unsigned k = 0; k < ninner && own; k++){
-                uint64_t at = (uint64_t)j->ea + (inner[k] - b) + 0x30;
-                own = at + 6 <= g_size && memcmp(g_base + at, "JOBCRT", 6) == 0;
-            }
-            if (own && spu_job_verify(j, ls, b)){ *base = b; return (int)i; }
-        }
-        if (!header) continue;
-        if (ninner == 8) break;
-        inner[ninner++] = b;
-    }
-    return -1;
-}
-static int spu_body_accept(unsigned i, uint32_t pc, const uint8_t* ls){
+static uint32_t g_body_hi[256];
+static uint32_t spu_body_hi(unsigned i){
+    if (i < 256 && g_body_hi[i]) return g_body_hi[i];
     const SpuBody* b = &g_spu_bodies[i];
-    if (pc < b->range[0] || pc >= b->range[1]) return 0;
-    if (memcmp(ls + *b->sig_at, b->sig, 16) != 0) return 0;
-    return spu_elfbody_ok(b->fn, ls) && spu_rawbody_ok(b->fn, ls);
+    uint32_t lo = b->range[0], hi = b->range[1];
+    for (unsigned k = 0; k < g_spu_njob_guest; k++){
+        if (g_spu_job_guest[k].fn != b->fn) continue;
+        uint32_t ea = g_spu_job_guest[k].ea;
+        if ((uint64_t)ea + 0x44 > g_size || memcmp(g_base + ea + 0x30, "JOBCRT", 6)) break;
+        uint32_t tot = PPU_LW(g_base, ea + 0x3c), img = PPU_LW(g_base, ea + 0x40);
+        if (img >= 0x80 && img <= tot && tot <= 0x40000 && lo + img < hi) hi = lo + img;
+        break;
+    }
+    uint32_t frame = 0x40000;
+    for (unsigned r = 0; r < N_RELOC_JOBS; r++)
+        if (g_reloc_jobs[r].lift_base < frame) frame = g_reloc_jobs[r].lift_base;
+    if (lo < frame && hi > frame) hi = frame;
+    if (i < 256) g_body_hi[i] = hi;
+    return hi;
 }
-int spu_body_hit(uint32_t pc, const uint8_t* ls){
-    uint32_t base;
-    if (spu_job_find(pc, ls, &base) >= 0) return 1;
-    for (unsigned i = 0; i < g_spu_nbodies; i++)
-        if (spu_body_accept(i, pc, ls)) return 1;
+static uint32_t g_body_ea[256];
+static uint32_t spu_body_ea(unsigned i){
+    if (i < 256 && g_body_ea[i]) return g_body_ea[i] == 1 ? 0 : g_body_ea[i];
+    uint32_t ea = 0;
+    for (unsigned k = 0; k < g_spu_njob_guest; k++)
+        if (g_spu_job_guest[k].fn == g_spu_bodies[i].fn){ ea = g_spu_job_guest[k].ea; break; }
+    if (i < 256) g_body_ea[i] = ea ? ea : 1;
+    return ea;
+}
+static int spu_job_staged_inside(unsigned i, uint32_t base, uint32_t pc, const uint8_t* ls){
+    uint32_t ea = spu_body_ea(i);
+    if (!ea) return 0;
+    for (uint32_t s = base + 0x400; s <= pc && s + 0x36 <= 0x40000; s += 0x400){
+        if (memcmp(ls + s + 0x30, "JOBCRT", 6) != 0) continue;
+        uint64_t own = (uint64_t)ea + (s - base) + 0x30;
+        if (own + 6 <= g_size && memcmp(g_base + own, "JOBCRT", 6) == 0) continue;
+        return 1;
+    }
     return 0;
+}
+int spu_body_accept(unsigned i, uint32_t pc, const uint8_t* ls){
+    const SpuBody* b = &g_spu_bodies[i];
+    if (!b->range || pc < b->range[0] || pc >= spu_body_hi(i)) return 0;
+    if (!b->sig || !b->sig_at || memcmp(ls + *b->sig_at, b->sig, 16) != 0) return 0;
+    if (b->entry == b->range[0] && spu_job_staged_inside(i, b->range[0], pc, ls)) return 0;
+    if (b->entry == b->range[0] && !spu_jobbody_verify(b->fn, ls, b->range[0])) return 0;
+    if (!spu_elfbody_ok(b->fn, ls)) return 0;
+    if (!spu_rawbody_ok(b->fn, ls)) return 0;
+    return 1;
 }
 extern void spu_job_c8cb80(SPUContext*);
+extern void spu_job_c8cb80_s5c00(SPUContext*);
+static int is_c8cb80(SpuBodyFn fn){ return fn == spu_job_c8cb80 || fn == spu_job_c8cb80_s5c00; }
 
-static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls, int32_t* bias){
-    SpuBodyFn fn = 0;
-    uint32_t base = 0;
-    int job = spu_job_find(pc, ls, &base);
-    if (job >= 0){
-        fn = g_spu_jobs[job].fn;
-        *bias = (int32_t)(base - g_spu_jobs[job].range[0]);
-    } else for (unsigned i = 0; i < g_spu_nbodies && !fn; i++)
-        if (spu_body_accept(i, pc, ls)){ fn = g_spu_bodies[i].fn; base = g_spu_bodies[i].entry; }
-    if (fn){
+static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls){
+    for (unsigned ri = 0; ri < N_RELOC_JOBS; ri++)
+        if (reloc_find_base(ri, &g_reloc_jobs[ri], pc, ls)) return g_reloc_fns[ri];
+    for (unsigned i=0;i<g_spu_nbodies;i++){
+        if (!spu_body_accept(i, pc, ls)) continue;
         {
-            { static struct { SpuBodyFn fn; uint32_t base, pc; } seen[128]; static int ns; int f=0;
-              for(int k=0;k<ns;k++) if(seen[k].fn==fn&&seen[k].base==base&&seen[k].pc==pc){f=1;break;}
-              if(!f&&ns<128){ seen[ns].fn=fn; seen[ns].base=base; seen[ns].pc=pc; ns++;
-                  if(job>=0) fprintf(stderr,"[SPU-RES] %lu job 0x%x base=0x%x pc=0x%x\n",
-                          (unsigned long)GetTickCount(),g_spu_jobs[job].ea,base,pc);
-                  else fprintf(stderr,"[SPU-RES] %lu body entry=0x%x pc=0x%x\n",
-                          (unsigned long)GetTickCount(),base,pc); } }
+            { static uint32_t seen[64][2]; static int ns; int f=0;
+              for(int k=0;k<ns;k++) if(seen[k][0]==i&&seen[k][1]==pc){f=1;break;}
+              if(!f&&ns<64){ seen[ns][0]=i; seen[ns][1]=pc; ns++;
+                  fprintf(stderr,"[SPU-RES] %lu body#%u entry=0x%x pc=0x%x\n",
+                          (unsigned long)GetTickCount(),i,g_spu_bodies[i].entry,pc); } }
             static int fspac=-1;
             if (fspac<0) fspac=config_advanced("PS3_FSPAC")?1:0;
-            if (base==0x4c00 && fspac){
+            if (g_spu_bodies[i].entry==0x4c00 && fspac){
                 static volatile long njd; long k=InterlockedIncrement(&njd);
                 if (k<=512 || (k%64)==0){
                     const uint8_t* a=ls+0x80;
@@ -2231,7 +2299,7 @@ static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls, int32_t* bias){
                 extern void spu_job_c8cb80(SPUContext*);
                 static int gate=-1;
                 if (gate<0){ const char* e=config_advanced("PS3_C8GATE"); gate=(e&&*e=='0')?0:1; }
-                if (gate && fn==spu_job_c8cb80){
+                if (gate && is_c8cb80(g_spu_bodies[i].fn)){
                     uint32_t need=0;
                     for (int slot=0; slot<2; slot++){
                         const uint8_t* row = ls + 0x3f500 + slot*0x100;
@@ -2262,13 +2330,13 @@ static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls, int32_t* bias){
             {
                 extern void spu_job_c8cb80(SPUContext*);
                 static int ci=-1; if(ci<0) ci=config_advanced("PS3_C8INTERP")?1:0;
-                if(ci==1 && fn==spu_job_c8cb80) fn=0;
+                if(ci==1 && is_c8cb80(g_spu_bodies[i].fn)) continue;
             }
             {
                 extern void spu_job_c8cb80(SPUContext*);
                 static int ct=-1; if(ct<0){ const char* e=config_advanced("PS3_C8TAB"); ct=e?atoi(e):0; }
                 static long ctdone;
-                if (ct==2 && base==0x4c00 && fn==spu_job_c8cb80){
+                if (ct==2 && g_spu_bodies[i].fn==spu_job_c8cb80){
                     uint8_t* lp=(uint8_t*)(uintptr_t)ls;
                     static const uint8_t mag[16]={0x3f,0x80,0,0, 0,0,0,0,
                                                   0x3f,0x80,0,0, 0x3f,0x80,0,0};
@@ -2281,7 +2349,7 @@ static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls, int32_t* bias){
                         fprintf(stderr,"[C8TAB] %lu mode2: %u zero rows filled (n=%ld)\n",
                                 (unsigned long)GetTickCount(),np,kd2);
                 }
-                if (ct==1 && base==0x4c00 && fn==spu_job_c8cb80){
+                if (ct==1 && g_spu_bodies[i].fn==spu_job_c8cb80){
                     static const uint8_t lsig[12]={0x3f,0x0f,0x8f,0x90,0x3f,0x1b,0x9b,0x9c,
                                                    0x3f,0x22,0xa2,0xa3};
                     uint8_t* lst=(uint8_t*)(uintptr_t)(ls+0xa400);
@@ -2304,7 +2372,7 @@ static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls, int32_t* bias){
                                     (unsigned long)GetTickCount(),kls);
                     }
                 }
-                if (ct==3 && base==0x4c00 && fn==spu_job_c8cb80){
+                if (ct==3 && g_spu_bodies[i].fn==spu_job_c8cb80){
                     uint8_t* lp=(uint8_t*)(uintptr_t)ls;
                     unsigned np=0;
                     for (uint32_t o=0x9280;o+16<=0xa460;o+=16){
@@ -2325,7 +2393,7 @@ static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls, int32_t* bias){
                         fprintf(stderr,"[C8TAB] %lu mode3: %u lane3 repaired (n=%ld)\n",
                                 (unsigned long)GetTickCount(),np,kd3);
                 }
-                if (ct==1 && base==0x4c00 && fn==spu_job_c8cb80 &&
+                if (ct==1 && g_spu_bodies[i].fn==spu_job_c8cb80 &&
                     InterlockedCompareExchange(&ctdone,1,0)==0){
                     static const uint8_t sig[16]={0x3f,0x0f,0x8f,0x90,0x3f,0x1b,0x9b,0x9c,
                                                   0x3f,0x22,0xa2,0xa3,0x00,0x00,0x00,0x00};
@@ -2360,7 +2428,7 @@ static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls, int32_t* bias){
                     if(e){ c8on=1; unsigned a,b;
                            if(sscanf(e,"%x:%x",&a,&b)==2){ clo=a; clen=b; } }
                     else c8on=0; }
-                if (c8on==1 && fn==spu_job_c8cb80){
+                if (c8on==1 && g_spu_bodies[i].fn==spu_job_c8cb80){
                     static volatile long nc8; long k=InterlockedIncrement(&nc8);
                     if (k<=32 || (k%256)==0){
                         unsigned np=0, zc=0, zm=0, zz=0, off;
@@ -2379,8 +2447,7 @@ static SpuBodyFn spu_resolve(uint32_t pc, const uint8_t* ls, int32_t* bias){
                     }
                 }
             }
-            if (fn) return fn;
-            *bias = 0;
+            return g_spu_bodies[i].fn;
         }
     }
     {

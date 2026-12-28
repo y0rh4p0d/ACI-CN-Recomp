@@ -951,45 +951,6 @@ void spu_stop(SPUContext* c, uint32_t code){
     t->stop_code = code; t->running = 0;
     EnterCriticalSection(&t->lock); WakeAllConditionVariable(&t->cv); LeaveCriticalSection(&t->lock);
 }
-static __m128 spu_finite(__m128 v){
-    __m128i i=_mm_castps_si128(v), wide=_mm_cmpgt_epi32(_mm_and_si128(i,_mm_set1_epi32(0x7fffffff)),_mm_set1_epi32(0x7f7fffff));
-    __m128i most=_mm_or_si128(_mm_andnot_si128(_mm_set1_epi32(0x7fffffff),i),_mm_set1_epi32(0x7f7fffff));
-    return _mm_castsi128_ps(_mm_blendv_epi8(i,most,wide));
-}
-__m128 spu_fmul_wide(__m128 a, __m128 b){ return _mm_mul_ps(spu_finite(a),spu_finite(b)); }
-__m128 spu_fmadd_wide(__m128 a, __m128 b, __m128 c){ return _mm_fmadd_ps(spu_finite(a),spu_finite(b),spu_finite(c)); }
-__m128 spu_fnmsub_wide(__m128 a, __m128 b, __m128 c){ return _mm_fnmadd_ps(spu_finite(a),spu_finite(b),spu_finite(c)); }
-__m128 spu_fmsub_wide(__m128 a, __m128 b, __m128 c){ return _mm_fmsub_ps(spu_finite(a),spu_finite(b),spu_finite(c)); }
-static double spu_double1(int op, volatile double* v){
-    unsigned mode=_mm_getcsr();
-    _mm_setcsr(mode&~SPU_FLOAT_MODE);
-    volatile double r=0;
-    switch(op){
-    case SPU_DFA:   r=v[0]+v[1]; break;
-    case SPU_DFS:   r=v[0]-v[1]; break;
-    case SPU_DFM:   r=v[0]*v[1]; break;
-    case SPU_DFMA:  r=__builtin_fma(v[0],v[1],v[2]); break;
-    case SPU_DFMS:  r=__builtin_fma(v[0],v[1],-v[2]); break;
-    case SPU_DFNMS: r=__builtin_fma(-v[0],v[1],v[2]); break;
-    case SPU_DFNMA: r=-__builtin_fma(v[0],v[1],v[2]); break;
-    }
-    _mm_setcsr(mode);
-    return r;
-}
-void spu_double(int op, SpuReg* t, const SpuReg* a, const SpuReg* b){
-    for(int j=0;j<2;j++){
-        volatile double v[3]={spu_getdf(a,j),spu_getdf(b,j),spu_getdf(t,j)};
-        spu_setdf(t,j,spu_double1(op,v));
-    }
-}
-void spu_frds(SpuReg* t, const SpuReg* a){
-    unsigned mode=_mm_getcsr();
-    volatile double d0=spu_getdf(a,0), d1=spu_getdf(a,1);
-    _mm_setcsr(mode&~SPU_FLOAT_MODE);
-    volatile float f0=(float)d0, f1=(float)d1;
-    _mm_setcsr(mode);
-    t->fp[0]=f0; t->w[1]=0; t->fp[2]=f1; t->w[3]=0;
-}
 void spu_unimpl(const char* m, uint32_t pc){ fprintf(stderr,"[SPU unimpl %s @0x%x]\n", m, pc); }
 
 void spu_push_inmbox(SpuThread* t, uint32_t v){
@@ -1010,8 +971,8 @@ void spu_signal(SpuThread* t, int which, uint32_t v){
     WakeAllConditionVariable(&t->cv); LeaveCriticalSection(&t->lock);
 }
 
-static SpuBodyFn (*g_resolver)(uint32_t pc, const uint8_t* ls, int32_t* bias) = 0;
-void spu_set_resolver(SpuBodyFn (*r)(uint32_t, const uint8_t*, int32_t*)){ g_resolver = r; }
+static SpuBodyFn (*g_resolver)(uint32_t pc, const uint8_t* ls) = 0;
+void spu_set_resolver(SpuBodyFn (*r)(uint32_t, const uint8_t*)){ g_resolver = r; }
 
 #define SPUP_MAX 128
 static struct { void* fn; volatile LONG64 ticks, calls; } g_spup[SPUP_MAX];
@@ -1072,9 +1033,9 @@ static void spuprof_lock(uint64_t t0){
 }
 static void spuprof_name(void* fn, char* out, size_t cap){
     if(fn==(void*)spu_interp){ snprintf(out,cap,"INTERP"); return; }
-    for(unsigned i=0;i<g_spu_njobs;i++)
-        if((void*)g_spu_jobs[i].fn==fn){
-            snprintf(out,cap,"job_%06x",g_spu_jobs[i].ea); return; }
+    for(unsigned i=0;i<g_spu_njob_guest;i++)
+        if((void*)g_spu_job_guest[i].fn==fn){
+            snprintf(out,cap,"job_%06x",g_spu_job_guest[i].ea); return; }
     for(unsigned i=0;i<g_spu_nbodies;i++)
         if((void*)g_spu_bodies[i].fn==fn){
             snprintf(out,cap,"body%u@%05x",i,g_spu_bodies[i].entry); return; }
@@ -1183,7 +1144,6 @@ static void spu_thread_prio(void){
 static DWORD WINAPI spu_thread_main(LPVOID p){
     SpuThread* t = (SpuThread*)p;
     t->running = 1;
-    spu_float_mode();
     spu_thread_prio();
     spuprof_init();
     SpuBodyFn fn = t->run;
@@ -1240,7 +1200,7 @@ static DWORD WINAPI spu_thread_main(LPVOID p){
             if (k<=16 || k%100000==0)
                 fprintf(stderr,"[SPU] LIVELOCK-GUARD pc=0x%x t=%p (n=%ld) - interp step\n",
                         t->ctx.pc,(void*)t,k);
-            t->ctx.pc_bias = 0; fn = spu_interp; continue;
+            fn = spu_interp; continue;
         }
         if (t->ctx.pc==0x3050){
             static volatile long ntk; long k=InterlockedIncrement(&ntk);
@@ -1250,8 +1210,7 @@ static DWORD WINAPI spu_thread_main(LPVOID p){
                 t->ctx.r[5].w[0],t->ctx.r[5].w[1], t->ctx.r[6].w[0],t->ctx.r[6].w[1]);
         }
         { uint64_t t_res=spuprof_now();
-          t->ctx.pc_bias = 0;
-          fn = g_resolver ? g_resolver(t->ctx.pc, t->ls, &t->ctx.pc_bias) : 0;
+          fn = g_resolver ? g_resolver(t->ctx.pc, t->ls) : 0;
           spuprof_resolve(t_res); }
         spuprof_tick();
     }

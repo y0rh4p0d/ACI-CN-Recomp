@@ -26,6 +26,13 @@ static void gen_controls(SpuReg* rt, uint32_t ea, int sz){
     spu_set_bytes(rt, t);
 }
 
+static int interp_body_hit(uint32_t pc, const uint8_t* ls){
+    if (spu_reloc_hit(pc, ls)) return 1;
+    for (unsigned i=0;i<g_spu_nbodies;i++)
+        if (spu_body_accept(i, pc, ls)) return 1;
+    return 0;
+}
+
 void spu_interp(SPUContext* c){
     uint8_t* ls = c->ls;
     uint32_t pc = c->pc & 0x3fffc;
@@ -75,7 +82,7 @@ void spu_interp(SPUContext* c){
 
         #define TAKE(target) do{ uint32_t _t=(target)&0x3fffc; \
             if (nohit[(_t>>2)&63]!=_t){ \
-                if (spu_body_hit(_t, ls)){ c->pc=_t; return; } \
+                if (interp_body_hit(_t, ls)){ c->pc=_t; return; } \
                 nohit[(_t>>2)&63]=_t; } \
             pc=_t; goto next_insn; }while(0)
 
@@ -94,13 +101,13 @@ void spu_interp(SPUContext* c){
             for(int i=0;i<4;i++) Tr->w[i]=(uint32_t)((int32_t)(int16_t)A->w[i]*(int32_t)(int16_t)B->w[i])+Cr->w[i];
             pc=next; goto next_insn; }
         case 0xd: { SpuReg* Cr=&c->r[op&0x7f]; SpuReg* Tr=&c->r[(op>>21)&0x7f];
-            Tr->f=spu_fnmsub(A->f,B->f,Cr->f);
+            for(int i=0;i<4;i++) Tr->fp[i]=Cr->fp[i]-A->fp[i]*B->fp[i];
             pc=next; goto next_insn; }
         case 0xe: { SpuReg* Cr=&c->r[op&0x7f]; SpuReg* Tr=&c->r[(op>>21)&0x7f];
-            Tr->f=spu_fmadd(A->f,B->f,Cr->f);
+            for(int i=0;i<4;i++) Tr->fp[i]=A->fp[i]*B->fp[i]+Cr->fp[i];
             pc=next; goto next_insn; }
         case 0xf: { SpuReg* Cr=&c->r[op&0x7f]; SpuReg* Tr=&c->r[(op>>21)&0x7f];
-            Tr->f=spu_fmsub(A->f,B->f,Cr->f);
+            for(int i=0;i<4;i++) Tr->fp[i]=A->fp[i]*B->fp[i]-Cr->fp[i];
             pc=next; goto next_insn; }
         default: break;
         }
@@ -169,10 +176,22 @@ void spu_interp(SPUContext* c){
         }
 
         switch (op >> 22){
-        case 0x1d8: T->v=spu_cflts(A->v,173-(int)((op>>14)&0xff)); pc=next; goto next_insn;
-        case 0x1d9: T->v=spu_cfltu(A->v,173-(int)((op>>14)&0xff)); pc=next; goto next_insn;
-        case 0x1da: T->f=spu_csflt(A->v,(int)((op>>14)&0xff)-155); pc=next; goto next_insn;
-        case 0x1db: T->f=spu_cuflt(A->v,(int)((op>>14)&0xff)-155); pc=next; goto next_insn;
+        case 0x1d8: { int s=173-(int)((op>>14)&0xff);
+            for(int i=0;i<4;i++){ double v=ldexp((double)A->fp[i],s);
+                if (v>2147483647.0) v=2147483647.0; if (v<-2147483648.0) v=-2147483648.0;
+                T->w[i]=(uint32_t)(int32_t)v; }
+            pc=next; goto next_insn; }
+        case 0x1d9: { int s=173-(int)((op>>14)&0xff);
+            for(int i=0;i<4;i++){ double v=ldexp((double)A->fp[i],s);
+                if (v>4294967295.0) v=4294967295.0; if (v<0) v=0;
+                T->w[i]=(uint32_t)v; }
+            pc=next; goto next_insn; }
+        case 0x1da: { int s=(int)((op>>14)&0xff)-155;
+            for(int i=0;i<4;i++) T->fp[i]=ldexpf((float)(int32_t)A->w[i],s);
+            pc=next; goto next_insn; }
+        case 0x1db: { int s=(int)((op>>14)&0xff)-155;
+            for(int i=0;i<4;i++) T->fp[i]=ldexpf((float)A->w[i],s);
+            pc=next; goto next_insn; }
         default: break;
         }
 
@@ -301,26 +320,28 @@ void spu_interp(SPUContext* c){
 
         case 0x2c4: for(int i=0;i<4;i++) T->fp[i]=A->fp[i]+B->fp[i]; break;
         case 0x2c5: for(int i=0;i<4;i++) T->fp[i]=A->fp[i]-B->fp[i]; break;
-        case 0x2c6: T->f=spu_fmul(A->f,B->f); break;
-        case 0x1b8: T->v=spu_frest(A->v); break;
-        case 0x1b9: T->v=spu_frsqest(A->v); break;
+        case 0x2c6: for(int i=0;i<4;i++) T->fp[i]=A->fp[i]*B->fp[i]; break;
+        case 0x1b8: for(int i=0;i<4;i++) T->fp[i]=1.0f/A->fp[i]; break;
+        case 0x1b9: for(int i=0;i<4;i++){ float v=A->fp[i]; T->fp[i]=1.0f/sqrtf(v<0?-v:v); } break;
         case 0x3d4: for(int i=0;i<4;i++) T->fp[i]=B->fp[i]; break;
-        case 0x3c2: T->v=spu_fceq(A->v,B->v); break;
-        case 0x2c2: T->v=spu_fcgt(A->v,B->v); break;
-        case 0x3ca: T->v=spu_fcmeq(A->v,B->v); break;
-        case 0x2ca: T->v=spu_fcmgt(A->v,B->v); break;
+        case 0x3c2: for(int i=0;i<4;i++) T->w[i]=spu_fceq1(A->w[i],B->w[i])?~0u:0u; break;
+        case 0x2c2: for(int i=0;i<4;i++) T->w[i]=spu_fcgt1(A->w[i],B->w[i])?~0u:0u; break;
+        case 0x3ca: for(int i=0;i<4;i++) T->w[i]=spu_fcmeq1(A->w[i],B->w[i])?~0u:0u; break;
+        case 0x2ca: for(int i=0;i<4;i++) T->w[i]=spu_fcmgt1(A->w[i],B->w[i])?~0u:0u; break;
         case 0x3b8: { double d0=(double)A->fp[0], d1=(double)A->fp[2]; setdf(T,0,d0); setdf(T,1,d1); } break;
-        case 0x3b9: spu_frds(T,A); break;
+        case 0x3b9: { float f0=(float)getdf(A,0), f1=(float)getdf(A,1);
+            uint32_t u0,u1; memcpy(&u0,&f0,4); memcpy(&u1,&f1,4);
+            T->w[0]=u0; T->w[1]=0; T->w[2]=u1; T->w[3]=0; } break;
         case 0x398: for(int i=0;i<4;i++) T->w[i]=0; break;
         case 0x3ba: break;
 
-        case 0x2cc: spu_double(SPU_DFA,T,A,B); break;
-        case 0x2cd: spu_double(SPU_DFS,T,A,B); break;
-        case 0x2ce: spu_double(SPU_DFM,T,A,B); break;
-        case 0x35c: spu_double(SPU_DFMA,T,A,B); break;
-        case 0x35d: spu_double(SPU_DFMS,T,A,B); break;
-        case 0x35e: spu_double(SPU_DFNMS,T,A,B); break;
-        case 0x35f: spu_double(SPU_DFNMA,T,A,B); break;
+        case 0x2cc: for(int j=0;j<2;j++) setdf(T,j,getdf(A,j)+getdf(B,j)); break;
+        case 0x2cd: for(int j=0;j<2;j++) setdf(T,j,getdf(A,j)-getdf(B,j)); break;
+        case 0x2ce: for(int j=0;j<2;j++) setdf(T,j,getdf(A,j)*getdf(B,j)); break;
+        case 0x35c: for(int j=0;j<2;j++) setdf(T,j,getdf(A,j)*getdf(B,j)+getdf(T,j)); break;
+        case 0x35d: for(int j=0;j<2;j++) setdf(T,j,getdf(A,j)*getdf(B,j)-getdf(T,j)); break;
+        case 0x35e: for(int j=0;j<2;j++) setdf(T,j,getdf(T,j)-getdf(A,j)*getdf(B,j)); break;
+        case 0x35f: for(int j=0;j<2;j++) setdf(T,j,-(getdf(A,j)*getdf(B,j)+getdf(T,j))); break;
         case 0x3c3: for(int j=0;j<2;j++) setd(T,j,(getdf(A,j)==getdf(B,j))?~0ull:0ull); break;
         case 0x2c3: for(int j=0;j<2;j++) setd(T,j,(getdf(A,j)>getdf(B,j))?~0ull:0ull); break;
         case 0x3cb: for(int j=0;j<2;j++) setd(T,j,(fabs(getdf(A,j))==fabs(getdf(B,j)))?~0ull:0ull); break;

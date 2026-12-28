@@ -95,9 +95,9 @@ static void lift_fp(std::string& o, uint32_t i, uint32_t addr, bool single){
     case 136: o+=F("ctx->f[%u] = -__builtin_fabs(ctx->f[%u]);\n",t,b); return;
     case 12:  o+=F("ctx->f[%u] = (double)(float)ctx->f[%u];\n",t,b); return;
     case 14: case 15:
-        o+=F("ctx->f[%u] = ppu_fctiw(ctx->f[%u],%d);\n",t,b,xo==15); return;
+        o+=F("{ double _d=ctx->f[%u]; int32_t v=_d>=2147483647.0?2147483647:_d<=-2147483648.0?(int32_t)-2147483648ll:(int32_t)_d; uint64_t u=(uint32_t)v; __builtin_memcpy(&ctx->f[%u],&u,8); }\n",b,t); return;
     case 814: case 815:
-        o+=F("ctx->f[%u] = ppu_fctid(ctx->f[%u],%d);\n",t,b,xo==815); return;
+        o+=F("{ int64_t v=(int64_t)ctx->f[%u]; __builtin_memcpy(&ctx->f[%u],&v,8); }\n",b,t); return;
     case 846:
         o+=F("{ int64_t v; __builtin_memcpy(&v,&ctx->f[%u],8); ctx->f[%u]=(double)v; }\n",b,t); return;
     case 583:
@@ -127,104 +127,119 @@ static void lift_vmx(std::string& o, uint32_t i, uint32_t addr){
     case 39: o+=F("ppu_vmsumuhs(%s,%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str(),V(vc).c_str()); return;
     case 40: o+=F("ppu_vmsumshm(%s,%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str(),V(vc).c_str()); return;
     case 41: o+=F("ppu_vmsumshs(%s,%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str(),V(vc).c_str()); return;
-    case 42: o+=F("ppu_vsel(%s,%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str(),V(vc).c_str()); return;
+    case 42: o+=F("for(int k=0;k<4;k++) ctx->v[%u].u32[k]=(ctx->v[%u].u32[k]&~ctx->v[%u].u32[k])|(ctx->v[%u].u32[k]&ctx->v[%u].u32[k]);\n",vt,va,vc,vb,vc); return;
     case 43: o+=F("ppu_vperm(%s,%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str(),V(vc).c_str()); return;
     case 44: o+=F("ppu_vsldoi(%s,%s,%s,%u);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str(),(i>>6)&0xF); return;
-    case 46: o+=F("ppu_vmaddfp(%s,%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str(),V(vc).c_str()); return;
-    case 47: o+=F("ppu_vnmsubfp(%s,%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str(),V(vc).c_str()); return;
+    case 46: o+=F("for(int k=0;k<4;k++) ctx->v[%u].f32[k]=ctx->v[%u].f32[k]*ctx->v[%u].f32[k]+ctx->v[%u].f32[k];\n",vt,va,vc,vb); return;
+    case 47: o+=F("for(int k=0;k<4;k++) ctx->v[%u].f32[k]=ctx->v[%u].f32[k]-ctx->v[%u].f32[k]*ctx->v[%u].f32[k];\n",vt,vb,va,vc); return;
     default: break;
     }
 
     {
         uint32_t xo10 = i & 0x3FF; bool dot = (i>>10)&1;
-        const char* cmp = nullptr;
+        const char* cmp = nullptr; int lanes = 0; bool sgn=false;
         switch(xo10){
-        case 6:   cmp="vcmpequb"; break;
-        case 70:  cmp="vcmpequh"; break;
-        case 134: cmp="vcmpequw"; break;
-        case 518: cmp="vcmpgtub"; break;
-        case 582: cmp="vcmpgtuh"; break;
-        case 646: cmp="vcmpgtuw"; break;
-        case 774: cmp="vcmpgtsb"; break;
-        case 838: cmp="vcmpgtsh"; break;
-        case 902: cmp="vcmpgtsw"; break;
-        case 198: cmp="vcmpeqfp"; break;
-        case 454: cmp="vcmpgefp"; break;
-        case 710: cmp="vcmpgtfp"; break;
+        case 6:   cmp="=="; lanes=16; break;
+        case 70:  cmp="=="; lanes=8;  break;
+        case 134: cmp="=="; lanes=4;  break;
+        case 518: cmp=">";  lanes=16; break;
+        case 582: cmp=">";  lanes=8;  break;
+        case 646: cmp=">";  lanes=4;  break;
+        case 774: cmp=">";  lanes=16; sgn=true; break;
+        case 838: cmp=">";  lanes=8;  sgn=true; break;
+        case 902: cmp=">";  lanes=4;  sgn=true; break;
+        case 198: cmp="=="; lanes=-4; break;
+        case 454: cmp=">="; lanes=-4; break;
+        case 710: cmp=">";  lanes=-4; break;
         case 966:
             o+=F("for(int k=0;k<4;k++){ float x=ctx->v[%u].f32[k],y=ctx->v[%u].f32[k];"
                  " ctx->v[%u].u32[k]=((x<=y)?0u:0x80000000u)|((x>=-y)?0u:0x40000000u); }\n",va,vb,vt);
             if (dot) o+=F("{ uint32_t z=ctx->v[%u].u32[0]|ctx->v[%u].u32[1]|ctx->v[%u].u32[2]|ctx->v[%u].u32[3]; ctx->cr[6]=(uint8_t)(z?0:2); }\n",vt,vt,vt,vt);
             return;
+        default: cmp=nullptr; break;
         }
         if (cmp){
-            o+=F("ppu_%s(%s,%s,%s);",cmp,V(vt).c_str(),V(va).c_str(),V(vb).c_str());
-            if (dot) o+=F(" ctx->cr[6]=ppu_vcr6(%s);",V(vt).c_str());
-            o+="\n"; return;
+            if (lanes==-4)
+                o+=F("for(int k=0;k<4;k++) ctx->v[%u].u32[k]=(ctx->v[%u].f32[k]%sctx->v[%u].f32[k])?0xFFFFFFFFu:0;\n",vt,va,cmp,vb);
+            else if (lanes==4)
+                o+=F("for(int k=0;k<4;k++) ctx->v[%u].u32[k]=(%sctx->v[%u].u32[k] %s %sctx->v[%u].u32[k])?0xFFFFFFFFu:0;\n",
+                     vt, sgn?"(int32_t)":"", va, cmp, sgn?"(int32_t)":"", vb);
+            else if (lanes==8)
+                o+=F("for(int k=0;k<8;k++) ppu_vsh(&ctx->v[%u],k,(%sppu_vh(&ctx->v[%u],k) %s %sppu_vh(&ctx->v[%u],k))?0xFFFF:0);\n",
+                     vt, sgn?"(int16_t)":"", va, cmp, sgn?"(int16_t)":"", vb);
+            else
+                o+=F("for(int k=0;k<16;k++) ppu_vsb(&ctx->v[%u],k,(%sppu_vb(&ctx->v[%u],k) %s %sppu_vb(&ctx->v[%u],k))?0xFF:0);\n",
+                     vt, sgn?"(int8_t)":"", va, cmp, sgn?"(int8_t)":"", vb);
+            if (dot)
+                o+=F("{ uint32_t _a=ctx->v[%u].u32[0]&ctx->v[%u].u32[1]&ctx->v[%u].u32[2]&ctx->v[%u].u32[3];"
+                     " uint32_t _o=ctx->v[%u].u32[0]|ctx->v[%u].u32[1]|ctx->v[%u].u32[2]|ctx->v[%u].u32[3];"
+                     " ctx->cr[6]=(uint8_t)(((_a==0xFFFFFFFFu)?8:0)|((_o==0)?2:0)); }\n",vt,vt,vt,vt,vt,vt,vt,vt);
+            return;
         }
     }
 
     uint32_t xo = i & 0x7FF;
+    auto w4 =[&](const char* expr){ o+=F("for(int k=0;k<4;k++) %s\n", F(expr,vt,va,vb).c_str()); };
     auto b16=[&](const char* expr){
         o+=F("for(int k=0;k<16;k++) ppu_vsb(&ctx->v[%u],k,(uint8_t)(%s));\n", vt, F(expr,va,vb).c_str()); };
     auto h8 =[&](const char* expr){
         o+=F("for(int k=0;k<8;k++) ppu_vsh(&ctx->v[%u],k,(uint16_t)(%s));\n", vt, F(expr,va,vb).c_str()); };
     switch(xo){
-    case 0:    o+=F("ppu_vaddubm(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 64:   o+=F("ppu_vadduhm(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 128:  o+=F("ppu_vadduwm(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 1024: o+=F("ppu_vsububm(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 1088: o+=F("ppu_vsubuhm(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 1152: o+=F("ppu_vsubuwm(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
+    case 0:    b16("ppu_vb(&ctx->v[%u],k)+ppu_vb(&ctx->v[%u],k)"); return;
+    case 64:   h8 ("ppu_vh(&ctx->v[%u],k)+ppu_vh(&ctx->v[%u],k)"); return;
+    case 128:  w4 ("ctx->v[%u].u32[k]=ctx->v[%u].u32[k]+ctx->v[%u].u32[k];"); return;
+    case 1024: b16("ppu_vb(&ctx->v[%u],k)-ppu_vb(&ctx->v[%u],k)"); return;
+    case 1088: h8 ("ppu_vh(&ctx->v[%u],k)-ppu_vh(&ctx->v[%u],k)"); return;
+    case 1152: w4 ("ctx->v[%u].u32[k]=ctx->v[%u].u32[k]-ctx->v[%u].u32[k];"); return;
     case 384:  o+=F("for(int k=0;k<4;k++){ uint32_t _s=ctx->v[%u].u32[k]+ctx->v[%u].u32[k]; ctx->v[%u].u32[k]=(_s<ctx->v[%u].u32[k])?1u:0u; }\n",va,vb,vt,va); return;
     case 1408: o+=F("for(int k=0;k<4;k++) ctx->v[%u].u32[k]=(ctx->v[%u].u32[k]>=ctx->v[%u].u32[k])?1u:0u;\n",vt,va,vb); return;
-    case 512:  o+=F("ppu_vaddubs(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 576:  o+=F("ppu_vadduhs(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
+    case 512:  b16("ppu_satub((int32_t)ppu_vb(&ctx->v[%u],k)+ppu_vb(&ctx->v[%u],k))"); return;
+    case 576:  h8 ("ppu_satuh((int32_t)ppu_vh(&ctx->v[%u],k)+ppu_vh(&ctx->v[%u],k))"); return;
     case 640:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].u32[k]=ppu_satuw((int64_t)ctx->v[%u].u32[k]+ctx->v[%u].u32[k]);\n",vt,va,vb); return;
-    case 768:  o+=F("ppu_vaddsbs(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 832:  o+=F("ppu_vaddshs(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
+    case 768:  b16("(uint8_t)ppu_satsb((int32_t)(int8_t)ppu_vb(&ctx->v[%u],k)+(int8_t)ppu_vb(&ctx->v[%u],k))"); return;
+    case 832:  h8 ("(uint16_t)ppu_satsh((int32_t)(int16_t)ppu_vh(&ctx->v[%u],k)+(int16_t)ppu_vh(&ctx->v[%u],k))"); return;
     case 896:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].s32[k]=ppu_satsw((int64_t)ctx->v[%u].s32[k]+ctx->v[%u].s32[k]);\n",vt,va,vb); return;
-    case 1536: o+=F("ppu_vsububs(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 1600: o+=F("ppu_vsubuhs(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
+    case 1536: b16("ppu_satub((int32_t)ppu_vb(&ctx->v[%u],k)-ppu_vb(&ctx->v[%u],k))"); return;
+    case 1600: h8 ("ppu_satuh((int32_t)ppu_vh(&ctx->v[%u],k)-ppu_vh(&ctx->v[%u],k))"); return;
     case 1664: o+=F("for(int k=0;k<4;k++) ctx->v[%u].u32[k]=ppu_satuw((int64_t)ctx->v[%u].u32[k]-ctx->v[%u].u32[k]);\n",vt,va,vb); return;
-    case 1792: o+=F("ppu_vsubsbs(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 1856: o+=F("ppu_vsubshs(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
+    case 1792: b16("(uint8_t)ppu_satsb((int32_t)(int8_t)ppu_vb(&ctx->v[%u],k)-(int8_t)ppu_vb(&ctx->v[%u],k))"); return;
+    case 1856: h8 ("(uint16_t)ppu_satsh((int32_t)(int16_t)ppu_vh(&ctx->v[%u],k)-(int16_t)ppu_vh(&ctx->v[%u],k))"); return;
     case 1920: o+=F("for(int k=0;k<4;k++) ctx->v[%u].s32[k]=ppu_satsw((int64_t)ctx->v[%u].s32[k]-ctx->v[%u].s32[k]);\n",vt,va,vb); return;
-    case 1026: o+=F("ppu_vavgub(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 1090: o+=F("ppu_vavguh(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
+    case 1026: b16("(uint8_t)(((uint32_t)ppu_vb(&ctx->v[%u],k)+ppu_vb(&ctx->v[%u],k)+1)>>1)"); return;
+    case 1090: h8 ("(uint16_t)(((uint32_t)ppu_vh(&ctx->v[%u],k)+ppu_vh(&ctx->v[%u],k)+1)>>1)"); return;
     case 1154: o+=F("for(int k=0;k<4;k++) ctx->v[%u].u32[k]=(uint32_t)(((uint64_t)ctx->v[%u].u32[k]+ctx->v[%u].u32[k]+1)>>1);\n",vt,va,vb); return;
     case 1282: b16("(uint8_t)(((int32_t)(int8_t)ppu_vb(&ctx->v[%u],k)+(int8_t)ppu_vb(&ctx->v[%u],k)+1)>>1)"); return;
     case 1346: h8 ("(uint16_t)(((int32_t)(int16_t)ppu_vh(&ctx->v[%u],k)+(int16_t)ppu_vh(&ctx->v[%u],k)+1)>>1)"); return;
     case 1410: o+=F("for(int k=0;k<4;k++) ctx->v[%u].s32[k]=(int32_t)(((int64_t)ctx->v[%u].s32[k]+ctx->v[%u].s32[k]+1)>>1);\n",vt,va,vb); return;
-    case 2:    o+=F("ppu_vmaxub(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 66:   o+=F("ppu_vmaxuh(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 130:  o+=F("ppu_vmaxuw(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 258:  o+=F("ppu_vmaxsb(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 322:  o+=F("ppu_vmaxsh(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 386:  o+=F("ppu_vmaxsw(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 514:  o+=F("ppu_vminub(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 578:  o+=F("ppu_vminuh(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 642:  o+=F("ppu_vminuw(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 770:  o+=F("ppu_vminsb(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 834:  o+=F("ppu_vminsh(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 898:  o+=F("ppu_vminsw(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 1028: o+=F("ppu_vand(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 1092: o+=F("ppu_vandc(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 1156: o+=F("ppu_vor(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 1220: o+=F("ppu_vxor(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 1284: o+=F("ppu_vnor(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
+    case 2:    o+=F("for(int k=0;k<16;k++){ uint8_t x=ppu_vb(&ctx->v[%u],k),y=ppu_vb(&ctx->v[%u],k); ppu_vsb(&ctx->v[%u],k,x>y?x:y); }\n",va,vb,vt); return;
+    case 66:   o+=F("for(int k=0;k<8;k++){ uint16_t x=ppu_vh(&ctx->v[%u],k),y=ppu_vh(&ctx->v[%u],k); ppu_vsh(&ctx->v[%u],k,x>y?x:y); }\n",va,vb,vt); return;
+    case 130:  o+=F("for(int k=0;k<4;k++){ uint32_t x=ctx->v[%u].u32[k],y=ctx->v[%u].u32[k]; ctx->v[%u].u32[k]=x>y?x:y; }\n",va,vb,vt); return;
+    case 258:  o+=F("for(int k=0;k<16;k++){ int8_t x=(int8_t)ppu_vb(&ctx->v[%u],k),y=(int8_t)ppu_vb(&ctx->v[%u],k); ppu_vsb(&ctx->v[%u],k,(uint8_t)(x>y?x:y)); }\n",va,vb,vt); return;
+    case 322:  o+=F("for(int k=0;k<8;k++){ int16_t x=(int16_t)ppu_vh(&ctx->v[%u],k),y=(int16_t)ppu_vh(&ctx->v[%u],k); ppu_vsh(&ctx->v[%u],k,(uint16_t)(x>y?x:y)); }\n",va,vb,vt); return;
+    case 386:  o+=F("for(int k=0;k<4;k++){ int32_t x=ctx->v[%u].s32[k],y=ctx->v[%u].s32[k]; ctx->v[%u].s32[k]=x>y?x:y; }\n",va,vb,vt); return;
+    case 514:  o+=F("for(int k=0;k<16;k++){ uint8_t x=ppu_vb(&ctx->v[%u],k),y=ppu_vb(&ctx->v[%u],k); ppu_vsb(&ctx->v[%u],k,x<y?x:y); }\n",va,vb,vt); return;
+    case 578:  o+=F("for(int k=0;k<8;k++){ uint16_t x=ppu_vh(&ctx->v[%u],k),y=ppu_vh(&ctx->v[%u],k); ppu_vsh(&ctx->v[%u],k,x<y?x:y); }\n",va,vb,vt); return;
+    case 642:  o+=F("for(int k=0;k<4;k++){ uint32_t x=ctx->v[%u].u32[k],y=ctx->v[%u].u32[k]; ctx->v[%u].u32[k]=x<y?x:y; }\n",va,vb,vt); return;
+    case 770:  o+=F("for(int k=0;k<16;k++){ int8_t x=(int8_t)ppu_vb(&ctx->v[%u],k),y=(int8_t)ppu_vb(&ctx->v[%u],k); ppu_vsb(&ctx->v[%u],k,(uint8_t)(x<y?x:y)); }\n",va,vb,vt); return;
+    case 834:  o+=F("for(int k=0;k<8;k++){ int16_t x=(int16_t)ppu_vh(&ctx->v[%u],k),y=(int16_t)ppu_vh(&ctx->v[%u],k); ppu_vsh(&ctx->v[%u],k,(uint16_t)(x<y?x:y)); }\n",va,vb,vt); return;
+    case 898:  o+=F("for(int k=0;k<4;k++){ int32_t x=ctx->v[%u].s32[k],y=ctx->v[%u].s32[k]; ctx->v[%u].s32[k]=x<y?x:y; }\n",va,vb,vt); return;
+    case 1028: w4("ctx->v[%u].u32[k]=ctx->v[%u].u32[k]&ctx->v[%u].u32[k];"); return;
+    case 1092: w4("ctx->v[%u].u32[k]=ctx->v[%u].u32[k]&~ctx->v[%u].u32[k];"); return;
+    case 1156: w4("ctx->v[%u].u32[k]=ctx->v[%u].u32[k]|ctx->v[%u].u32[k];"); return;
+    case 1220: w4("ctx->v[%u].u32[k]=ctx->v[%u].u32[k]^ctx->v[%u].u32[k];"); return;
+    case 1284: w4("ctx->v[%u].u32[k]=~(ctx->v[%u].u32[k]|ctx->v[%u].u32[k]);"); return;
     case 4:    o+=F("for(int k=0;k<16;k++){ uint8_t x=ppu_vb(&ctx->v[%u],k); int s=ppu_vb(&ctx->v[%u],k)&7; ppu_vsb(&ctx->v[%u],k,(uint8_t)((x<<s)|(x>>((8-s)&7)))); }\n",va,vb,vt); return;
     case 68:   o+=F("for(int k=0;k<8;k++){ uint16_t x=ppu_vh(&ctx->v[%u],k); int s=ppu_vh(&ctx->v[%u],k)&15; ppu_vsh(&ctx->v[%u],k,(uint16_t)((x<<s)|(x>>((16-s)&15)))); }\n",va,vb,vt); return;
     case 132:  o+=F("for(int k=0;k<4;k++){ uint32_t x=ctx->v[%u].u32[k]; int s=ctx->v[%u].u32[k]&31; ctx->v[%u].u32[k]=(x<<s)|(s?(x>>(32-s)):0); }\n",va,vb,vt); return;
     case 260:  o+=F("for(int k=0;k<16;k++) ppu_vsb(&ctx->v[%u],k,(uint8_t)(ppu_vb(&ctx->v[%u],k)<<(ppu_vb(&ctx->v[%u],k)&7)));\n",vt,va,vb); return;
     case 324:  o+=F("for(int k=0;k<8;k++) ppu_vsh(&ctx->v[%u],k,(uint16_t)(ppu_vh(&ctx->v[%u],k)<<(ppu_vh(&ctx->v[%u],k)&15)));\n",vt,va,vb); return;
-    case 388:  o+=F("ppu_vslw(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
+    case 388:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].u32[k]=ctx->v[%u].u32[k]<<(ctx->v[%u].u32[k]&31);\n",vt,va,vb); return;
     case 516:  o+=F("for(int k=0;k<16;k++) ppu_vsb(&ctx->v[%u],k,(uint8_t)(ppu_vb(&ctx->v[%u],k)>>(ppu_vb(&ctx->v[%u],k)&7)));\n",vt,va,vb); return;
     case 580:  o+=F("for(int k=0;k<8;k++) ppu_vsh(&ctx->v[%u],k,(uint16_t)(ppu_vh(&ctx->v[%u],k)>>(ppu_vh(&ctx->v[%u],k)&15)));\n",vt,va,vb); return;
-    case 644:  o+=F("ppu_vsrw(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
+    case 644:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].u32[k]=ctx->v[%u].u32[k]>>(ctx->v[%u].u32[k]&31);\n",vt,va,vb); return;
     case 772:  o+=F("for(int k=0;k<16;k++) ppu_vsb(&ctx->v[%u],k,(uint8_t)((int8_t)ppu_vb(&ctx->v[%u],k)>>(ppu_vb(&ctx->v[%u],k)&7)));\n",vt,va,vb); return;
     case 836:  o+=F("for(int k=0;k<8;k++) ppu_vsh(&ctx->v[%u],k,(uint16_t)((int16_t)ppu_vh(&ctx->v[%u],k)>>(ppu_vh(&ctx->v[%u],k)&15)));\n",vt,va,vb); return;
-    case 900:  o+=F("ppu_vsraw(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
+    case 900:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].s32[k]=ctx->v[%u].s32[k]>>(ctx->v[%u].u32[k]&31);\n",vt,va,vb); return;
     case 452:  o+=F("ppu_vsl(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
     case 708:  o+=F("ppu_vsr(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
     case 1036: o+=F("ppu_vslo(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
@@ -242,34 +257,34 @@ static void lift_vmx(std::string& o, uint32_t i, uint32_t addr){
     case 1672: o+=F("ppu_vsum2sws(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
     case 1800: o+=F("ppu_vsum4sbs(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
     case 1928: o+=F("ppu_vsumsws(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 10:   o+=F("ppu_vaddfp(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 74:   o+=F("ppu_vsubfp(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 1034: o+=F("ppu_vmaxfp(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 1098: o+=F("ppu_vminfp(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 266:  o+=F("ppu_vrefp(%s,%s);\n",V(vt).c_str(),V(vb).c_str()); return;
-    case 330:  o+=F("ppu_vrsqrtefp(%s,%s);\n",V(vt).c_str(),V(vb).c_str()); return;
+    case 10:   w4("ctx->v[%u].f32[k]=ctx->v[%u].f32[k]+ctx->v[%u].f32[k];"); return;
+    case 74:   w4("ctx->v[%u].f32[k]=ctx->v[%u].f32[k]-ctx->v[%u].f32[k];"); return;
+    case 1034: o+=F("for(int k=0;k<4;k++){ float x=ctx->v[%u].f32[k],y=ctx->v[%u].f32[k]; ctx->v[%u].f32[k]=x>y?x:y; }\n",va,vb,vt); return;
+    case 1098: o+=F("for(int k=0;k<4;k++){ float x=ctx->v[%u].f32[k],y=ctx->v[%u].f32[k]; ctx->v[%u].f32[k]=x<y?x:y; }\n",va,vb,vt); return;
+    case 266:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].f32[k]=1.0f/ctx->v[%u].f32[k];\n",vt,vb); return;
+    case 330:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].f32[k]=1.0f/__builtin_sqrtf(ctx->v[%u].f32[k]);\n",vt,vb); return;
     case 394:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].f32[k]=__builtin_exp2f(ctx->v[%u].f32[k]);\n",vt,vb); return;
     case 458:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].f32[k]=__builtin_log2f(ctx->v[%u].f32[k]);\n",vt,vb); return;
-    case 522:  o+=F("ppu_vrfin(%s,%s);\n",V(vt).c_str(),V(vb).c_str()); return;
-    case 586:  o+=F("ppu_vrfiz(%s,%s);\n",V(vt).c_str(),V(vb).c_str()); return;
-    case 650:  o+=F("ppu_vrfip(%s,%s);\n",V(vt).c_str(),V(vb).c_str()); return;
-    case 714:  o+=F("ppu_vrfim(%s,%s);\n",V(vt).c_str(),V(vb).c_str()); return;
-    case 842:  o+=F("ppu_vcfsx(%s,%s,%u);\n",V(vt).c_str(),V(vb).c_str(),va); return;
-    case 778:  o+=F("ppu_vcfux(%s,%s,%u);\n",V(vt).c_str(),V(vb).c_str(),va); return;
-    case 970:  o+=F("ppu_vctsxs(%s,%s,%u);\n",V(vt).c_str(),V(vb).c_str(),va); return;
-    case 906:  o+=F("ppu_vctuxs(%s,%s,%u);\n",V(vt).c_str(),V(vb).c_str(),va); return;
-    case 524:  o+=F("ppu_vspltb(%s,%s,%u);\n",V(vt).c_str(),V(vb).c_str(),va); return;
-    case 588:  o+=F("ppu_vsplth(%s,%s,%u);\n",V(vt).c_str(),V(vb).c_str(),va); return;
-    case 652:  o+=F("ppu_vspltw(%s,%s,%u);\n",V(vt).c_str(),V(vb).c_str(),va); return;
-    case 780:  o+=F("ppu_vspltisb(%s,%d);\n",V(vt).c_str(),(int)((va<<27))>>27); return;
-    case 844:  o+=F("ppu_vspltish(%s,%d);\n",V(vt).c_str(),(int)((va<<27))>>27); return;
-    case 908:  o+=F("ppu_vspltisw(%s,%d);\n",V(vt).c_str(),(int)((va<<27))>>27); return;
-    case 12:   o+=F("ppu_vmrghb(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 76:   o+=F("ppu_vmrghh(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 140:  o+=F("ppu_vmrghw(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 268:  o+=F("ppu_vmrglb(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 332:  o+=F("ppu_vmrglh(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
-    case 396:  o+=F("ppu_vmrglw(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
+    case 522:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].f32[k]=__builtin_nearbyintf(ctx->v[%u].f32[k]);\n",vt,vb); return;
+    case 586:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].f32[k]=__builtin_truncf(ctx->v[%u].f32[k]);\n",vt,vb); return;
+    case 650:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].f32[k]=__builtin_ceilf(ctx->v[%u].f32[k]);\n",vt,vb); return;
+    case 714:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].f32[k]=__builtin_floorf(ctx->v[%u].f32[k]);\n",vt,vb); return;
+    case 842:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].f32[k]=(float)ctx->v[%u].s32[k]/(float)(1u<<%u);\n",vt,vb,va); return;
+    case 778:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].f32[k]=(float)ctx->v[%u].u32[k]/(float)(1u<<%u);\n",vt,vb,va); return;
+    case 970:  o+=F("for(int k=0;k<4;k++){ int ov=0; ctx->v[%u].s32[k]=(int32_t)ppu_satf2i(ctx->v[%u].f32[k]*(float)(1u<<%u),&ov); }\n",vt,vb,va); return;
+    case 906:  o+=F("for(int k=0;k<4;k++){ double d=(double)ctx->v[%u].f32[k]*(double)(1u<<%u); ctx->v[%u].u32[k]=d<0?0u:d>4294967295.0?0xFFFFFFFFu:(uint32_t)d; }\n",vb,va,vt); return;
+    case 524:  o+=F("{ uint8_t s=ppu_vb(&ctx->v[%u],%u); for(int k=0;k<16;k++) ppu_vsb(&ctx->v[%u],k,s); }\n",vb,va&15,vt); return;
+    case 588:  o+=F("{ uint16_t s=ppu_vh(&ctx->v[%u],%u); for(int k=0;k<8;k++) ppu_vsh(&ctx->v[%u],k,s); }\n",vb,va&7,vt); return;
+    case 652:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].u32[k]=ctx->v[%u].u32[%u];\n",vt,vb,va&3); return;
+    case 780:  o+=F("for(int k=0;k<16;k++) ppu_vsb(&ctx->v[%u],k,(uint8_t)%d);\n",vt,(int)((va<<27))>>27); return;
+    case 844:  o+=F("for(int k=0;k<8;k++) ppu_vsh(&ctx->v[%u],k,(uint16_t)%d);\n",vt,(int)((va<<27))>>27); return;
+    case 908:  o+=F("for(int k=0;k<4;k++) ctx->v[%u].s32[k]=(int32_t)(%d);\n",vt,(int)((va<<27))>>27); return;
+    case 12:   o+=F("{ PPUVec r; for(int k=0;k<8;k++){ ppu_vsb(&r,2*k,ppu_vb(&ctx->v[%u],k)); ppu_vsb(&r,2*k+1,ppu_vb(&ctx->v[%u],k)); } ctx->v[%u]=r; }\n",va,vb,vt); return;
+    case 76:   o+=F("{ PPUVec r; for(int k=0;k<4;k++){ ppu_vsh(&r,2*k,ppu_vh(&ctx->v[%u],k)); ppu_vsh(&r,2*k+1,ppu_vh(&ctx->v[%u],k)); } ctx->v[%u]=r; }\n",va,vb,vt); return;
+    case 140:  o+=F("{ PPUVec r; r.u32[0]=ctx->v[%u].u32[0]; r.u32[1]=ctx->v[%u].u32[0]; r.u32[2]=ctx->v[%u].u32[1]; r.u32[3]=ctx->v[%u].u32[1]; ctx->v[%u]=r; }\n",va,vb,va,vb,vt); return;
+    case 268:  o+=F("{ PPUVec r; for(int k=0;k<8;k++){ ppu_vsb(&r,2*k,ppu_vb(&ctx->v[%u],8+k)); ppu_vsb(&r,2*k+1,ppu_vb(&ctx->v[%u],8+k)); } ctx->v[%u]=r; }\n",va,vb,vt); return;
+    case 332:  o+=F("{ PPUVec r; for(int k=0;k<4;k++){ ppu_vsh(&r,2*k,ppu_vh(&ctx->v[%u],4+k)); ppu_vsh(&r,2*k+1,ppu_vh(&ctx->v[%u],4+k)); } ctx->v[%u]=r; }\n",va,vb,vt); return;
+    case 396:  o+=F("{ PPUVec r; r.u32[0]=ctx->v[%u].u32[2]; r.u32[1]=ctx->v[%u].u32[2]; r.u32[2]=ctx->v[%u].u32[3]; r.u32[3]=ctx->v[%u].u32[3]; ctx->v[%u]=r; }\n",va,vb,va,vb,vt); return;
     case 14:   o+=F("ppu_vpkuhum(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
     case 78:   o+=F("ppu_vpkuwum(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
     case 142:  o+=F("ppu_vpkuhus(%s,%s,%s);\n",V(vt).c_str(),V(va).c_str(),V(vb).c_str()); return;
@@ -410,7 +425,7 @@ static bool lift_insn(std::string& o, const ElfImage& elf, uint32_t i, uint32_t 
         else if(xo==225) o+=F("ppu_setcrbit(ctx,%u, (ppu_crbit(ctx,%u)&ppu_crbit(ctx,%u))^1u);\n",RT(i),RA(i),RB(i));
         else if(xo==33)  o+=F("ppu_setcrbit(ctx,%u, (ppu_crbit(ctx,%u)|ppu_crbit(ctx,%u))^1u);\n",RT(i),RA(i),RB(i));
         else if(xo==289) o+=F("ppu_setcrbit(ctx,%u, (ppu_crbit(ctx,%u)^ppu_crbit(ctx,%u))^1u);\n",RT(i),RA(i),RB(i));
-        else if(xo==150) o+="PPU_LWSYNC();\n";
+        else if(xo==150) o+="/* isync */\n";
         else o+=F("ppu_unimpl(\"%s\",0x%x);\n",di.mnem.c_str(),addr);
         } break;
     case 17: o+="ppu_syscall(ctx, base);\n"; break;
@@ -502,8 +517,8 @@ static bool lift_insn(std::string& o, const ElfImage& elf, uint32_t i, uint32_t 
         case 439: o+=F("PPU_STH(base,(uint32_t)(ctx->r[%u]+ctx->r[%u]),(uint16_t)%s); ctx->r[%u]+=ctx->r[%u];\n",RA(i),RB(i),rS().c_str(),RA(i),RB(i)); break;
         case 149: o+=F("PPU_STD(base,%s,%s);\n",ea_x(i).c_str(),rS().c_str()); break;
         case 181: o+=F("PPU_STD(base,(uint32_t)(ctx->r[%u]+ctx->r[%u]),%s); ctx->r[%u]+=ctx->r[%u];\n",RA(i),RB(i),rS().c_str(),RA(i),RB(i)); break;
-        case 534: o+=F("%s = __builtin_bswap32(PPU_LW(base,%s));\n",rT().c_str(),ea_x(i).c_str()); break;
-        case 790: o+=F("%s = __builtin_bswap16(PPU_LH(base,%s));\n",rT().c_str(),ea_x(i).c_str()); break;
+        case 534: o+=F("{ uint32_t v; __builtin_memcpy(&v, base+(%s), 4); %s=v; }\n",ea_x(i).c_str(),rT().c_str()); break;
+        case 790: o+=F("{ uint16_t v; __builtin_memcpy(&v, base+(%s), 2); %s=v; }\n",ea_x(i).c_str(),rT().c_str()); break;
         case 662: o+=F("{ uint32_t v=(uint32_t)%s; __builtin_memcpy(base+(%s), &v, 4); }\n",rS().c_str(),ea_x(i).c_str()); break;
         case 918: o+=F("{ uint16_t v=(uint16_t)%s; __builtin_memcpy(base+(%s), &v, 2); }\n",rS().c_str(),ea_x(i).c_str()); break;
         case 597: { uint32_t nb=RB(i)?RB(i):32;
@@ -521,16 +536,16 @@ static bool lift_insn(std::string& o, const ElfImage& elf, uint32_t i, uint32_t 
         case 727: o+=F("PPU_STFD(base,%s,ctx->f[%u]);\n",ea_x(i).c_str(),RT(i)); break;
         case 759: o+=F("PPU_STFD(base,(uint32_t)(ctx->r[%u]+ctx->r[%u]),ctx->f[%u]); ctx->r[%u]+=ctx->r[%u];\n",RA(i),RB(i),RT(i),RA(i),RB(i)); break;
         case 983: o+=F("{ int32_t v; __builtin_memcpy(&v,&ctx->f[%u],4); PPU_STW(base,%s,(uint32_t)v); }\n",RT(i),ea_x(i).c_str()); break;
-        case 103: case 359: o+=F("PPU_LVX(&ctx->v[%u],base,%s);\n",RT(i),ea_x(i).c_str()); break;
-        case 231: case 487: o+=F("PPU_STVX(&ctx->v[%u],base,%s);\n",RT(i),ea_x(i).c_str()); break;
+        case 103: case 359: o+=F("{ uint32_t e=%s & ~0xFu; for(int k=0;k<4;k++) ctx->v[%u].u32[k]=PPU_LW(base,e+4*k); }\n",ea_x(i).c_str(),RT(i)); break;
+        case 231: case 487: o+=F("{ uint32_t e=%s & ~0xFu; for(int k=0;k<4;k++) PPU_STW(base,e+4*k,ctx->v[%u].u32[k]); }\n",ea_x(i).c_str(),RT(i)); break;
         case 6:   o+=F("ppu_lvsl(&ctx->v[%u],%s);\n",RT(i),ea_x(i).c_str()); break;
         case 38:  o+=F("ppu_lvsr(&ctx->v[%u],%s);\n",RT(i),ea_x(i).c_str()); break;
         case 7:   o+=F("{ uint32_t e=%s; ppu_vsb(&ctx->v[%u], e&0xF, PPU_LB(base,e)); }\n",ea_x(i).c_str(),RT(i)); break;
         case 39:  o+=F("{ uint32_t e=%s & ~1u; ppu_vsh(&ctx->v[%u], (e&0xF)>>1, PPU_LH(base,e)); }\n",ea_x(i).c_str(),RT(i)); break;
         case 135: o+=F("{ uint32_t e=%s; PPU_STB(base,e, ppu_vb(&ctx->v[%u], e&0xF)); }\n",ea_x(i).c_str(),RT(i)); break;
         case 167: o+=F("{ uint32_t e=%s & ~1u; PPU_STH(base,e, ppu_vh(&ctx->v[%u], (e&0xF)>>1)); }\n",ea_x(i).c_str(),RT(i)); break;
-        case 519: case 775: o+=F("PPU_LVLX(&ctx->v[%u],base,%s);\n",RT(i),ea_x(i).c_str()); break;
-        case 551: case 807: o+=F("PPU_LVRX(&ctx->v[%u],base,%s);\n",RT(i),ea_x(i).c_str()); break;
+        case 519: case 775: o+=F("{ uint32_t e=%s; int n=e&0xF; for(int k=0;k<16;k++) ppu_vsb(&ctx->v[%u],k,(k<16-n)?PPU_LB(base,e+(uint32_t)k):0); }\n",ea_x(i).c_str(),RT(i)); break;
+        case 551: case 807: o+=F("{ uint32_t e=%s; int n=e&0xF; for(int k=0;k<16;k++) ppu_vsb(&ctx->v[%u],k,(k>=16-n)?PPU_LB(base,e-16u+(uint32_t)k):0); }\n",ea_x(i).c_str(),RT(i)); break;
         case 647: case 903: o+=F("{ uint32_t e=%s; int n=e&0xF; for(int k=0;k<16-n;k++) PPU_STB(base,e+(uint32_t)k,ppu_vb(&ctx->v[%u],k)); }\n",ea_x(i).c_str(),RT(i)); break;
         case 679: case 935: o+=F("{ uint32_t e=%s; int n=e&0xF; for(int k=16-n;k<16;k++) PPU_STB(base,e-16u+(uint32_t)k,ppu_vb(&ctx->v[%u],k)); }\n",ea_x(i).c_str(),RT(i)); break;
         case 71:  o+=F("{ uint32_t e=%s & ~3u; int el=(e&0xF)>>2; ctx->v[%u].u32[el]=PPU_LW(base,e); }\n",ea_x(i).c_str(),RT(i)); break;
@@ -539,12 +554,12 @@ static bool lift_insn(std::string& o, const ElfImage& elf, uint32_t i, uint32_t 
         case 84:  o+=F("%s=ppu_ldarx(ctx,base,%s);\n",rT().c_str(),ea_x(i).c_str()); break;
         case 150: o+=F("ppu_stwcx(ctx,base,%s,(uint32_t)%s);\n",ea_x(i).c_str(),rS().c_str()); break;
         case 214: o+=F("ppu_stdcx(ctx,base,%s,%s);\n",ea_x(i).c_str(),rS().c_str()); break;
-        case 598: o+=((i>>21)&3)?"PPU_LWSYNC();\n":"PPU_SYNC();\n"; break;
-        case 854: o+="PPU_LWSYNC();\n"; break;
+        case 598: o+="/* sync */\n"; break;
+        case 854: o+="/* eieio */\n"; break;
         case 278: case 246: case 54: case 86: case 982: case 758: case 470:
             o+="/* cache hint (dcbt/dcbtst/dcbst/dcbf/icbi/dcba) */\n"; break;
         case 1014:
-            o+=F("{ uint32_t e=%s & ~0x7Fu; __builtin_memset(base+e,0,128); }\n",ea_x(i).c_str()); break;
+            o+=F("{ uint32_t e=%s & ~0x7Fu; for(int k=0;k<128;k++) base[e+k]=0; }\n",ea_x(i).c_str()); break;
         default:  o+=F("ppu_unimpl(\"%s\",0x%x);\n",di.mnem.c_str(),addr); break;
         }
         } break;
@@ -554,219 +569,54 @@ static bool lift_insn(std::string& o, const ElfImage& elf, uint32_t i, uint32_t 
     return false;
 }
 
-static std::vector<uint32_t> read_jump_table(const ElfImage& elf, uint32_t table, uint32_t bctr){
-    std::vector<uint32_t> got;
-    uint32_t first=0xFFFFFFFFu;
-    for(int k=0;k<1024;k++){
-        uint32_t at=table+4u*(uint32_t)k;
-        if(table==bctr+4 && at>=first) break;
-        int32_t rel=(int32_t)elf.r32(at);
-        if(rel>0x20000 || rel<-0x20000) break;
-        uint32_t target=table+(uint32_t)rel;
-        if(target<elf.code_lo || target>=elf.code_hi || (target&3)) break;
-        if(!ppu_decode(elf.r32(target),target).valid) break;
-        if(target>table && target<first) first=target;
-        got.push_back(target);
-    }
-    return got;
-}
-
-static bool is_table_jump(const ElfImage& elf, uint32_t a){
-    uint32_t add=elf.r32(a-8), ext=elf.r32(a-12), ld=elf.r32(a-16);
-    if(OPCD(add)!=31 || XO(add)!=266 || OPCD(ext)!=31) return false;
-    if(XO(ext)==341) return RT(ext)==RA(add) || RT(ext)==RB(add);
-    return XO(ext)==986 && OPCD(ld)==31 && XO(ld)==23 && (RA(ext)==RA(add) || RA(ext)==RB(add));
-}
-
-static bool table_matches_bound(const ElfImage& elf, uint32_t bctr, const std::vector<uint32_t>& targets){
-    for(uint32_t a=bctr-4; a>=bctr-0x60 && a>elf.code_lo; a-=4){
-        uint32_t w=elf.r32(a);
-        if(OPCD(w)==10) return targets.size()>=UI(w)+1u;
-    }
-    return false;
-}
-
 static void recover_jump_tables(const ElfImage& elf, uint32_t start, uint32_t end,
-                                const std::set<uint32_t>& tocs,
-                                std::map<uint32_t,std::vector<uint32_t>>& jt,
-                                std::vector<uint32_t>& unread){
-    for(uint32_t a=start; a<end; a+=4){
+                                const std::set<uint32_t>& tocs, std::set<uint32_t>& leaders,
+                                std::map<uint32_t,std::vector<uint32_t>>& jt){
+    if(tocs.empty()) return;
+    for(uint32_t a=start+4; a<end; a+=4){
         uint32_t i=elf.r32(a);
         if(!(OPCD(i)==19 && XO(i)==528 && BO(i)==20 && !LK(i))) continue;
-        if(a<elf.code_lo+64) continue;
         uint32_t mc=elf.r32(a-4);
-        if(OPCD(mc)!=31 || XO(mc)!=467 || (((mc>>16)&0x1F)|(((mc>>11)&0x1F)<<5))!=9) continue;
-        uint32_t lo=a-0x400>elf.code_lo && a>0x400 ? a-0x400 : (uint32_t)elf.code_lo;
-        std::vector<uint32_t> best;
-        for(uint32_t b=a-8; b>=a-64; b-=4){
+        if(!(OPCD(mc)==31 && XO(mc)==467)) continue;
+        if((((mc>>16)&0x1F)|(((mc>>11)&0x1F)<<5))!=9) continue;
+        uint32_t rctr=RT(mc);
+        uint32_t lo = (a>=start+64)? a-64 : start;
+        uint32_t rbase=0xFF; int32_t off=0; bool ok=false;
+        for(uint32_t b=a-8; b>=lo; b-=4){
             uint32_t w=elf.r32(b);
-            if(!(OPCD(w)==31 && XO(w)==266 && RT(w)==RT(mc))) continue;
-            for(uint32_t reg : {RA(w),RB(w)}){
-                int seen=0;
-                for(uint32_t d=b-4; d>=lo && seen<4; d-=4){
-                    uint32_t lw=elf.r32(d);
-                    if(!(OPCD(lw)==32 && RT(lw)==reg && RA(lw)==2)) continue;
-                    ++seen;
-                    for(uint32_t toc : tocs){
-                        uint32_t table=elf.r32(toc+(uint32_t)Dimm(lw));
-                        if(!table) continue;
-                        std::vector<uint32_t> got=read_jump_table(elf,table,a);
-                        if(table==a+4 && got.size()>=2){ best=got; goto found; }
-                        if(seen==1 && got.size()>best.size()) best.swap(got);
+            if(OPCD(w)==31 && XO(w)==266 && RT(w)==rctr){
+                uint32_t cand[2]={RA(w),RB(w)};
+                for(uint32_t c=0;c<2 && !ok;c++)
+                    for(uint32_t d=b-4; d>=start; d-=4){
+                        uint32_t lw=elf.r32(d);
+                        if(OPCD(lw)==32 && RT(lw)==cand[c] && RA(lw)==2){
+                            rbase=cand[c]; off=(int16_t)(lw&0xFFFF); ok=true; break;
+                        }
+                        if(d==start) break;
                     }
-                }
+                break;
             }
-            break;
+            if(b==lo) break;
         }
-found:
-        if(best.size()<2){ if(is_table_jump(elf,a)) unread.push_back(a); continue; }
-        jt[a]=best;
-    }
-}
-
-struct GprUse { uint32_t reads=0, writes=0, base=0; bool load=false, store=false, step=false; };
-
-static GprUse gpr_use(uint32_t i){
-    GprUse u; uint32_t op=OPCD(i), xo=XO(i);
-    uint32_t t=1u<<RT(i), a=1u<<RA(i), b=1u<<RB(i), a0=RA(i)?a:0;
-    if(op==14 || op==15){ u.reads=a0; u.writes=t; u.step=RA(i)==RT(i) && RA(i) && UI(i); return u; }
-    if(op==7 || op==8 || op==12 || op==13){ u.reads=a; u.writes=t; u.step=(op>=12) && RA(i)==RT(i) && UI(i); return u; }
-    if(op>=20 && op<=30){ u.reads=t|((op==23||(op==30&&((i>>2)&7)>=4))?b:0)|(op==20?a:0); u.writes=a; return u; }
-    if(op>=32 && op<=35){ u.load=true; u.base=a0; u.writes=t; if(op&1){ u.writes|=a; u.step=true; } return u; }
-    if(op>=40 && op<=43){ u.load=true; u.base=a0; u.writes=t; if(op&1){ u.writes|=a; u.step=true; } return u; }
-    if(op>=48 && op<=51){ u.load=true; u.base=a0; if(op&1){ u.writes=a; u.step=true; } return u; }
-    if(op==58){ u.load=true; u.base=a0; u.writes=t; if((i&3)==1){ u.writes|=a; u.step=true; } return u; }
-    if(op==46){ u.load=true; u.base=a0; return u; }
-    if((op>=36 && op<=39) || op==44 || op==45 || (op>=52 && op<=55)){
-        u.store=true; u.base=a0; if(op&1){ u.writes=a; u.step=true; } return u; }
-    if(op==62){ u.store=true; u.base=a0; if((i&3)==1){ u.writes=a; u.step=true; } return u; }
-    if(op!=31) return u;
-    switch(xo){
-    case 23: case 87: case 279: case 343: case 341: case 21: case 534: case 790: case 535: case 599:
-        u.load=true; u.base=a0|b; if(xo!=535 && xo!=599) u.writes=t; return u;
-    case 55: case 119: case 311: case 53: case 567: case 631:
-        u.load=true; u.base=a|b; u.writes=a|(xo<500?t:0); u.step=true; return u;
-    case 103: case 359: case 519: case 775: case 551: case 807: case 7: case 39: case 71: case 597:
-        u.load=true; u.base=a0|b; return u;
-    case 266: case 40: case 10: case 8: case 138: case 136: case 235: case 233:
-        u.reads=a|b; u.writes=t; u.step=(xo==266) && (RA(i)==RT(i))!=(RB(i)==RT(i)); return u;
-    case 104: case 202: case 200: case 234: case 232: u.reads=a; u.writes=t; return u;
-    case 28: case 444: case 316: case 476: case 124: case 60: case 412: case 284:
-    case 24: case 536: case 792: case 27: case 539: case 794: u.reads=t|b; u.writes=a; return u;
-    case 954: case 922: case 986: case 824: case 826: case 827: case 26: case 58: u.reads=t; u.writes=a; return u;
-    case 151: case 215: case 407: case 149: case 663: case 727: case 983: case 231: case 487:
-        u.store=true; u.base=a0|b; return u;
-    case 183: case 247: case 439: case 181: case 695: case 759:
-        u.store=true; u.base=a|b; u.writes=a; u.step=true; return u;
-    }
-    return u;
-}
-
-static bool leaves_generated_code(uint32_t i){
-    uint32_t op=OPCD(i);
-    if(op==17) return true;
-    if((op==16 || op==18) && LK(i)) return true;
-    if(op==19){ uint32_t xo=XO(i); return xo==150 || ((xo==16 || xo==528) && LK(i)); }
-    if(op==31){ uint32_t xo=XO(i); return xo==20 || xo==84 || xo==150 || xo==214 || xo==598 || xo==854 || xo==371; }
-    return false;
-}
-
-static std::vector<uint8_t> on_cycle(const std::vector<std::vector<uint32_t>>& next, const std::vector<uint8_t>& cut){
-    uint32_t n=(uint32_t)next.size(), order=0;
-    std::vector<uint32_t> num(n,0), low(n,0), stack, pos(n,0), call;
-    std::vector<uint8_t> in(n,0), res(n,0);
-    for(uint32_t r=0;r<n;r++){
-        if(num[r] || cut[r]) continue;
-        call.push_back(r);
-        while(!call.empty()){
-            uint32_t v=call.back();
-            if(!num[v]){ num[v]=low[v]=++order; stack.push_back(v); in[v]=1; }
-            bool down=false;
-            while(pos[v]<next[v].size()){
-                uint32_t w=next[v][pos[v]++];
-                if(cut[w]) continue;
-                if(!num[w]){ call.push_back(w); down=true; break; }
-                if(in[w] && num[w]<low[v]) low[v]=num[w];
-                if(w==v) res[v]=1;
+        if(!ok) continue;
+        (void)rbase;
+        std::vector<uint32_t> best;
+        for(uint32_t toc : tocs){
+            uint32_t table_base = elf.r32(toc + (uint32_t)off);
+            if(!table_base) continue;
+            std::vector<uint32_t> got;
+            for(int k=0;k<512;k++){
+                int32_t entoff=(int32_t)elf.r32(table_base + 4u*(uint32_t)k);
+                if(entoff>0x200000 || entoff<-0x200000) break;
+                uint32_t target = table_base + (uint32_t)entoff;
+                if(target<elf.code_lo || target>=elf.code_hi || (target&3)) break;
+                if(!ppu_decode(elf.r32(target),target).valid) break;
+                got.push_back(target);
             }
-            if(down) continue;
-            call.pop_back();
-            if(!call.empty() && low[v]<low[call.back()]) low[call.back()]=low[v];
-            if(low[v]==num[v]){
-                bool many=stack.back()!=v;
-                for(;;){ uint32_t w=stack.back(); stack.pop_back(); in[w]=0; if(many) res[w]=1; if(w==v) break; }
-            }
+            if(got.size()>best.size()) best.swap(got);
         }
-    }
-    return res;
-}
-
-static std::vector<uint8_t> find_waits(const ElfImage& elf, uint32_t start, uint32_t end,
-                                            const std::map<uint32_t,std::vector<uint32_t>>& jt){
-    uint32_t n=(end-start)/4;
-    std::vector<uint8_t> wait(n,0), cut(n,0);
-    std::vector<std::vector<uint32_t>> next(n);
-    std::vector<GprUse> use(n);
-    bool back=false;
-    auto edge=[&](uint32_t k, uint32_t target){
-        if(target<start || target>=end) return;
-        uint32_t w=(target-start)/4; next[k].push_back(w); if(w<=k) back=true;
-    };
-    for(uint32_t k=0;k<n;k++){
-        uint32_t a=start+4*k, i=elf.r32(a), op=OPCD(i);
-        use[k]=gpr_use(i); cut[k]=leaves_generated_code(i);
-        bool falls=true;
-        if(op==18){ int32_t li=(int32_t)(i&0x03FFFFFC); li<<=6; li>>=6;
-            if(!LK(i)){ edge(k,AA(i)?(uint32_t)li:a+li); falls=false; } }
-        else if(op==16){ int32_t bd=(int16_t)(i&0xFFFC); if(!LK(i)) edge(k,AA(i)?(uint32_t)bd:a+bd); }
-        else if(op==19 && (XO(i)==16 || XO(i)==528) && BO(i)==20 && !LK(i)){
-            falls=false; auto t=jt.find(a); if(t!=jt.end()) for(uint32_t x : t->second) edge(k,x); }
-        if(falls && k+1<n) next[k].push_back(k+1);
-    }
-    if(!back) return wait;
-    std::vector<uint8_t> any=on_cycle(next,cut);
-    bool some=false;
-    for(uint32_t k=0;k<n;k++) if(any[k] && use[k].load) some=true;
-    if(!some) return wait;
-    std::vector<uint8_t> varies(n,0);
-    for(uint32_t k=0;k<n;k++) varies[k]=use[k].writes && (use[k].load || use[k].step);
-    std::vector<std::vector<uint8_t>> same(32);
-    for(int round=0; round<5; round++){
-        for(uint32_t r=0;r<32;r++){
-            bool wanted=false;
-            for(uint32_t k=0;k<n && !wanted;k++) wanted=any[k] && ((use[k].reads|use[k].base)>>r&1);
-            if(!wanted){ same[r].assign(n,1); continue; }
-            std::vector<uint8_t> c=cut;
-            for(uint32_t k=0;k<n;k++) if(varies[k] && (use[k].writes>>r&1)) c[k]=1;
-            same[r]=on_cycle(next,c);
-            for(uint32_t k=0;k<n;k++) if(c[k] && !cut[k]) same[r][k]=0;
-        }
-        bool more=false;
-        for(uint32_t k=0;k<n;k++){
-            if(!any[k] || varies[k] || !use[k].writes) continue;
-            for(uint32_t r=0;r<32;r++)
-                if((use[k].reads>>r&1) && !same[r][k]){ varies[k]=1; more=true; break; }
-        }
-        if(!more) break;
-    }
-    bool waits=false;
-    for(uint32_t k=0;k<n;k++){
-        if(!any[k] || !(use[k].load || use[k].store)) continue;
-        bool moves=false;
-        for(uint32_t r=0;r<32;r++) if((use[k].base>>r&1) && !same[r][k]) moves=true;
-        wait[k]=!moves;
-        if(!moves && use[k].load) waits=true;
-    }
-    if(!waits) wait.assign(n,0);
-    return wait;
-}
-
-static void force_access(std::string& o, size_t from){
-    static const char* const names[]={"PPU_LB(","PPU_LH(","PPU_LW(","PPU_LD(","PPU_LFS(","PPU_LFD(","PPU_LVX(","PPU_LVLX(","PPU_LVRX(",
-                                       "PPU_STB(","PPU_STH(","PPU_STW(","PPU_STD(","PPU_STFS(","PPU_STFD(","PPU_STVX("};
-    for(const char* name : names){
-        std::string n=name, v=n.substr(0,n.size()-1)+"_V(";
-        for(size_t at=o.find(n,from); at!=std::string::npos; at=o.find(n,at+v.size())) o.replace(at,n.size(),v);
+        if(best.size()<2) continue;
+        for(uint32_t t : best){ if(t>=start && t<end) leaders.insert(t); jt[a].push_back(t); }
     }
 }
 
@@ -827,14 +677,10 @@ static bool lift_patched(std::string& o, const ElfImage& elf, uint32_t i, uint32
 }
 
 std::string lift_function(const ElfImage& elf, uint32_t start, uint32_t end,
-                          std::set<uint32_t>& called, const std::set<uint32_t>& tocs, LiftNotes& notes){
+                          std::set<uint32_t>& called, const std::set<uint32_t>& tocs){
+    std::set<uint32_t> leaders;
     std::map<uint32_t,std::vector<uint32_t>> jt;
-    std::vector<uint32_t> unread;
-    recover_jump_tables(elf, start, end, tocs, jt, unread);
-    std::vector<uint8_t> wait = find_waits(elf, start, end, jt);
-    notes.enter_anywhere = !unread.empty();
-    notes.unread.insert(notes.unread.end(), unread.begin(), unread.end());
-    for(auto& t : jt){ notes.tables++; notes.checked += table_matches_bound(elf, t.first, t.second); }
+    recover_jump_tables(elf, start, end, tocs, leaders, jt);
 
     std::string body;
     bool ended = false;
@@ -854,16 +700,14 @@ std::string lift_function(const ElfImage& elf, uint32_t start, uint32_t end,
             ended = true;
         } else {
             auto pt = g_patches.find(a);
-            size_t from = body.size();
             ended = (pt == g_patches.end()) ? lift_insn(body, elf, i, a, start, end, called)
                                             : lift_patched(body, elf, i, a, start, end, called, pt->second);
-            if (wait[(a-start)/4]){ force_access(body, from); notes.waits++; }
         }
     }
     if (!ended){ body += F("    sub_%x(ctx, base); return;\n", end); called.insert(end); }
 
     std::string out = F("void sub_%x(PPUContext* ctx, uint8_t* base) {\n", start);
-    out += F("    PPU_ENTER(0x%xu);\n", start);
+    out += F("    PPU_CURFN(0x%xu);\n", start);
     if (start==0x8b8d2cu){
         out += "    ctx->resume_pc = 0;\n";
         out += "    uint64_t a1 = ctx->r[3];\n";
@@ -877,7 +721,7 @@ std::string lift_function(const ElfImage& elf, uint32_t start, uint32_t end,
         out += "}\n";
         return out;
     }
-    if (notes.enter_anywhere){
+    {
         out += "    static const void* const Ltab[] = {\n        ";
         int col=0;
         for (uint32_t a=start; a<end; a+=4){
